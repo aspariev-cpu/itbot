@@ -7,7 +7,27 @@ const path = require('node:path');
 const fs = require('node:fs');
 const services = require('./public/services.json');
 const {BOT_TOKEN, WEBAPP_URL, GROUP_ID, DATABASE_URL, PORT=3000, BRAND='Digital Solutions'}=process.env;
-if (!BOT_TOKEN || !WEBAPP_URL || !GROUP_ID || !DATABASE_URL || !process.env.ADMIN_IDS) throw new Error('Заполните .env по примеру .env.example');
+const requiredEnv = [
+    'BOT_TOKEN',
+    'WEBAPP_URL',
+    'GROUP_ID',
+    'DATABASE_URL',
+    'ADMIN_IDS'
+];
+
+for (const key of requiredEnv) {
+    console.log(`[ENV] ${key}: ${process.env[key]?.trim() ? 'OK' : 'MISSING'}`);
+}
+
+const missingEnv = requiredEnv.filter(
+    key => !process.env[key]?.trim()
+);
+
+if (missingEnv.length > 0) {
+    throw new Error(
+        `Отсутствуют переменные: ${missingEnv.join(', ')}`
+    );
+}
 if (!WEBAPP_URL.startsWith('https://')) throw new Error('WEBAPP_URL должен начинаться с https://');
 const admins=new Set(process.env.ADMIN_IDS.split(',').map(x=>x.trim()).filter(Boolean));
 const pool=new Pool({connectionString:DATABASE_URL, ...(process.env.DB_SSL==='true'?{ssl:{rejectUnauthorized:true}}:{})});
