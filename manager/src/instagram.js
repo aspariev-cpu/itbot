@@ -155,7 +155,9 @@ async function conversations({ after, limit = 30 } = {}) {
 }
 
 async function conversationMessages(id, { after, limit = 30 } = {}) {
-    if (!/^\d+$/.test(String(id))) throw new InstagramApiError('Некорректный ID диалога.', { status: 400 });
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,512}$/.test(id)) {
+    throw new InstagramApiError('Некорректный ID диалога.', { status: 400 });
+}
     const result = await request(`${id}/messages`, { fields: 'id,created_time,from,to,message,attachments,reply_to', limit: Math.min(50, Math.max(1, Number(limit) || 30)), after });
     return { data: result.data || [], paging: { next: Boolean(result.paging?.next), after: result.paging?.cursors?.after || null } };
 }
