@@ -81,3 +81,13 @@ test('Telegram AI draft uses conversation and knowledge, does not queue delivery
     assert.equal(answer.draft,'Какие данные нужно учитывать?');assert.match(prompt,/Учёт заявок/);assert.match(prompt,/\[phone\]/);assert.doesNotMatch(prompt,/999 123 45 67/);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM telegram_crm_outbox')).rows[0].n,0);
 });
+
+test('Telegram auto ignores old history, claims only enabled new messages and queues once',async t=>{
+    const {db}=await setup(t);const row=await ticket(db);const auto=require('../src/telegram-auto');
+    const message=(id,text)=>bot.recordMessage(db,row.id,{message_id:id,date:Math.floor(Date.now()/1000),text},{origin:'client',direction:'inbound',privateId:id});
+    await message(101,'Старое сообщение');await auto.setMode(db,row.id,true);
+    let calls=0;const run=auto.createTelegramAuto({pool:db,transaction:fn=>fn(db),generate:async()=>{calls++;return {text:'{"reply":"Какая CRM нужна?","handoff":false}'};},knowledge:async()=>[],redact,enabled:()=>true,wake:()=>{}});
+    await run();assert.equal(calls,0);await message(102,'Нужна CRM');await run();await run();assert.equal(calls,1);
+    const {rows:[job]}=await db.query('SELECT actor,state FROM telegram_crm_outbox');assert.equal(job.actor,'telegram-ai');assert.equal(job.state,'queued');
+    await auto.setMode(db,row.id,false);assert.equal((await db.query('SELECT state FROM telegram_crm_outbox')).rows[0].state,'cancelled');
+});
