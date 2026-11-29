@@ -21,8 +21,8 @@ async function setup(t) {
     const db=adapter(pg);await pg.exec(original);await pg.exec(bot.schema);
     await migrate({query:sql=>pg.exec(sql)});return {pg,db};
 }
-async function ticket(db,uid='123456789') {
-    const {rows:[t]}=await db.query("INSERT INTO tickets(telegram_id,name,username,service,thread_id) VALUES($1,'Тестовый клиент','test_client','crm',100) RETURNING *",[uid]);return t;
+async function ticket(db,uid='123456789',threadId=100) {
+    const {rows:[t]}=await db.query("INSERT INTO tickets(telegram_id,name,username,service,thread_id) VALUES($1,'Тестовый клиент','test_client','crm',$2) RETURNING *",[uid,threadId]);return t;
 }
 
 test('common schema remains additive and migration is idempotent',async t=>{
@@ -86,8 +86,50 @@ test('Telegram auto ignores old history, claims only enabled new messages and qu
     const {db}=await setup(t);const row=await ticket(db);const auto=require('../src/telegram-auto');
     const message=(id,text)=>bot.recordMessage(db,row.id,{message_id:id,date:Math.floor(Date.now()/1000),text},{origin:'client',direction:'inbound',privateId:id});
     await message(101,'Старое сообщение');await auto.setMode(db,row.id,true);
-    let calls=0;const run=auto.createTelegramAuto({pool:db,transaction:fn=>fn(db),generate:async()=>{calls++;return {text:'{"reply":"Какая CRM нужна?","handoff":false}'};},knowledge:async()=>[],redact,enabled:()=>true,wake:()=>{}});
+    let calls=0;const run=auto.createTelegramAuto({pool:db,transaction:fn=>fn(db),generate:async()=>{calls++;return {text:'{"reply":"Какая CRM нужна?","handoff":false}'};},knowledge:async()=>[],redact,wake:()=>{}});
     await run();assert.equal(calls,0);await message(102,'Нужна CRM');await run();await run();assert.equal(calls,1);
     const {rows:[job]}=await db.query('SELECT actor,state FROM telegram_crm_outbox');assert.equal(job.actor,'telegram-ai');assert.equal(job.state,'queued');
     await auto.setMode(db,row.id,false);assert.equal((await db.query('SELECT state FROM telegram_crm_outbox')).rows[0].state,'cancelled');
+});
+
+test('Telegram automatically enrolls new threads and leaves older and manually handled threads alone', async t => {
+    const { db } = await setup(t);
+    const auto = require('../src/telegram-auto');
+    const old = await ticket(db, '222000001');
+    const fresh = await ticket(db, '222000002', 101);
+    const handled = await ticket(db, '222000003', 102);
+    await db.query("UPDATE tickets SET created_at=now()-interval '1 hour' WHERE id=$1", [old.id]);
+    const message = (row, id, origin, direction) => bot.recordMessage(db, row.id, {
+        message_id: id, date: Math.floor(Date.now()/1000), text: 'Интересует CRM'
+    }, { origin, direction, privateId:id });
+    await message(old, 101, 'client', 'inbound');
+    await message(fresh, 102, 'client', 'inbound');
+    await message(handled, 103, 'client', 'inbound');
+    await message(handled, 104, 'group', 'outbound');
+    await message(handled, 105, 'client', 'inbound');
+    let generated = 0;
+    const run = auto.createTelegramAuto({
+        pool: db, transaction: action => action(db), knowledge: async () => [], redact, wake: () => {},
+        generate: async () => { generated++; return { text: '{"reply":"Уточните задачу","handoff":false}' }; }
+    });
+    await run();
+    await run();
+    assert.equal(generated, 1);
+    const { rows: [job] } = await db.query('SELECT ticket_id,state FROM telegram_crm_outbox');
+    assert.equal(String(job.ticket_id), String(fresh.id));
+    assert.equal(job.state, 'queued');
+    assert.equal((await db.query('SELECT count(*)::int AS count FROM telegram_crm_ai_modes')).rows[0].count, 1);
+
+    await auto.setChannelEnabled(db, false);
+    assert.equal((await db.query('SELECT state FROM telegram_crm_outbox')).rows[0].state, 'cancelled');
+    const paused = await ticket(db, '222000004', 103);
+    await message(fresh, 106, 'client', 'inbound');
+    await message(paused, 107, 'client', 'inbound');
+    await run();
+    await auto.setChannelEnabled(db, true);
+    await run();
+    assert.equal(generated, 1, 'Resuming skips messages and tickets created during the pause');
+    await message(fresh, 108, 'client', 'inbound');
+    await run();
+    assert.equal(generated, 2);
 });

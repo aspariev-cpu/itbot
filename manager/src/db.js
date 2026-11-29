@@ -150,6 +150,9 @@ async function migrate(db = pool) {
         );
         INSERT INTO app_settings(key,value) VALUES('direct_ai','{"enabled":false,"newMode":"off"}')
             ON CONFLICT (key) DO NOTHING;
+        INSERT INTO app_settings(key,value)
+            VALUES('telegram_auto_reply',jsonb_build_object('enabled',true,'newThreadsFrom',now()))
+            ON CONFLICT (key) DO NOTHING;
         CREATE TABLE IF NOT EXISTS direct_ai_replies (
             inbound_id TEXT PRIMARY KEY, client_id BIGINT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
             state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','draft','sending','sent','handoff','skipped','failed')),

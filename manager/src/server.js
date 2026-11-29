@@ -1639,7 +1639,21 @@ async function syncTelegramCrm() {
 }
 app.get('/api/telegram/threads', requireAuth, requireRole('messaging'), async (_req,res)=>{
     await syncTelegramCrm();
-    res.json(await telegramCrm.listThreads(pool));
+    const [threads, channel] = await Promise.all([
+        telegramCrm.listThreads(pool), telegramAuto.channelSettings(pool)
+    ]);
+    res.json({ ...threads, automaticAvailable: channel.enabled });
+});
+app.patch('/api/telegram/ai/settings', requireAuth, requireRole('settings'), requireSameOrigin, async (req,res) => {
+    const enabled = req.body?.enabled;
+    if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'Укажите режим автоответов Telegram.' });
+    const settings = await directTransaction(pool, async db => {
+        const saved = await telegramAuto.setChannelEnabled(db, enabled);
+        await db.query("INSERT INTO audit_log(actor,action,subject,details) VALUES($1,'telegram.ai.settings','telegram_auto_reply',$2)",
+            [req.session.user.login, JSON.stringify(saved)]);
+        return saved;
+    });
+    res.json(settings);
 });
 app.get('/api/telegram/threads/:id', requireAuth, requireRole('messaging'), async (req,res)=>{
     const id=telegramCrm.ticketId(req.params.id);
@@ -1651,14 +1665,15 @@ app.get('/api/telegram/threads/:id', requireAuth, requireRole('messaging'), asyn
 app.patch('/api/telegram/threads/:id/ai', requireAuth, requireRole('messaging'), requireRole('ai'), requireSameOrigin, async (req,res)=>{
     const id=telegramCrm.ticketId(req.params.id),enabled=req.body?.enabled;
     if(!id||typeof enabled!=='boolean')return res.status(400).json({error:'Некорректный режим ИИ.'});
-    if(enabled&&process.env.AI_AUTO_REPLY_ENABLED!=='true')return res.status(409).json({error:'Автоответы отключены на сервере.'});
     if(!await telegramCrm.hasBotTables(pool))return res.status(404).json({error:'Telegram не подключён.'});
     const saved=await directTransaction(pool,async db=>{
+        if (enabled && !(await telegramAuto.channelSettings(db, { lock: true })).enabled) return { channelDisabled: true };
         if(!await telegramAuto.lockTicket(db,id))return null;
         const mode=await telegramAuto.setMode(db,id,enabled);
         if(mode)await db.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'telegram.ai.mode',$2)",[req.session.user.login,id]);
         return mode;
     });
+    if (saved?.channelDisabled) return res.status(409).json({ error: 'Автоответы Telegram приостановлены. Разрешите их в разделе Telegram.' });
     if(!saved)return res.status(409).json({error:'Диалог закрыт или отсутствует.'});
     res.json(saved);
 });
@@ -1734,7 +1749,7 @@ async function main() {
 // directTimer.unref();
 // void runDirectPoll();
     const telegramTimer=setInterval(()=>syncTelegramCrm().catch(()=>console.error('Telegram CRM sync failed')),10000);telegramTimer.unref();
-    const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact,enabled:()=>process.env.AI_AUTO_REPLY_ENABLED==='true'});
+    const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact});
     const telegramAiTimer = setInterval(() => {
     runTelegramAuto().catch(error => {
         console.error('Telegram AI processing failed:', {

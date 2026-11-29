@@ -1569,7 +1569,8 @@ async function renderCalendar(root) {
 let telegramRefreshTimer;
 async function renderTelegram(root) {
     clearInterval(telegramRefreshTimer);
-    root.innerHTML = `<div class="page-heading"><div><p class="eyebrow">ОСНОВНОЙ КАНАЛ</p><h1>Telegram</h1><p class="muted">Диалоги бота, общая CRM и черновики ответов ИИ.</p></div><button class="button" data-tg-refresh>Обновить</button></div>
+    root.innerHTML = `<div class="page-heading"><div><p class="eyebrow">ОСНОВНОЙ КАНАЛ</p><h1>Telegram</h1><p class="muted">Диалоги бота, автоответы и черновики ИИ.</p></div><button class="button" data-tg-refresh>Обновить</button></div>
+      <div class="inline-form"><button type="button" class="button" data-tg-channel-toggle hidden></button><small class="muted" data-tg-channel-status role="status"></small></div>
       <div class="messenger telegram-messenger"><aside class="panel thread-list"><div class="inline-form"><input data-tg-search type="search" placeholder="Поиск клиента или заявки" aria-label="Поиск Telegram"><select data-tg-filter aria-label="Статус заявки"><option value="">Все</option><option value="new">Новые</option><option value="working">В работе</option><option value="closed">Закрытые</option></select></div><p class="muted" data-tg-list-status></p><div data-tg-list></div></aside>
       <article class="panel chat-panel"><h2 data-tg-title>Выберите диалог</h2><p class="muted" data-tg-info></p><div data-tg-project></div><div class="inline-form hidden" data-tg-ai-tools><label>Режим ИИ<select data-tg-ai-mode><option value="off">Выключен</option><option value="auto">Автоматический</option></select></label><small class="muted" data-tg-ai-status></small></div><div class="chat-messages" data-tg-chat></div><div data-tg-outbox></div><form class="draft-form hidden" data-tg-compose><label>Ответ клиенту<textarea name="text" rows="3" maxlength="4000" placeholder="Введите сообщение" required></textarea></label><div class="inline-form"><button type="button" class="button" data-tg-draft>✧ Черновик ИИ</button><button type="submit" class="button primary">Отправить через бота</button></div></form><p class="muted" role="status" data-tg-state></p><small class="muted">Отображаются последние 200 сохранённых сообщений. Текст старых сообщений, для которых бот сохранял только ID, недоступен. Вложения пока показаны как сведения о файле.</small></article></div>`;
     const panel=root.querySelector('.telegram-messenger'),el=name=>root.querySelector('[data-tg-'+name+']');
@@ -1583,6 +1584,30 @@ async function renderTelegram(root) {
     draft.hidden=!canUseAi;
     let aiBusy=false;
     const aiMode=el('ai-mode');
+    const channelToggle=el('channel-toggle');
+    let channelEnabled=false, channelBusy=false;
+    channelToggle.hidden=!canManageSettings;
+    channelToggle.disabled=true;
+    function showChannel(enabled) {
+        channelEnabled=enabled;
+        channelToggle.textContent=enabled?'Приостановить автоответы Telegram':'Разрешить автоответы Telegram';
+        channelToggle.disabled=channelBusy;
+        el('channel-status').textContent=enabled?'ИИ включается для новых обращений. У существующих диалогов свой режим.':'Автоответы Telegram приостановлены.';
+        aiMode.querySelector('[value="auto"]').disabled=!enabled;
+    }
+    channelToggle.onclick=async()=>{
+        if(channelBusy)return;
+        const enabled=!channelEnabled;
+        const question=enabled?'Разрешить ИИ отвечать на новые обращения Telegram?':'Приостановить автоответы Telegram и отменить ожидающие отправки ИИ?';
+        if(!confirm(question))return;
+        channelBusy=true;
+        channelToggle.disabled=true;
+        try{
+            const result=await api('/api/telegram/ai/settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});
+            if(active())showChannel(result.enabled===true);
+        }catch(error){if(active())state.textContent=error.message;}
+        finally{channelBusy=false;if(active()){channelToggle.disabled=false;await refresh();}}
+    };
     function drawList() {
         const q=search.value.trim().toLocaleLowerCase();
         list.innerHTML=rows.filter(t=>(!filter.value||t.status===filter.value)&&(!q||[t.name,t.username,t.id,t.telegram_id,t.preview].some(x=>String(x??'').toLocaleLowerCase().includes(q))))
@@ -1605,7 +1630,7 @@ async function renderTelegram(root) {
         el('ai-tools').classList.toggle('hidden',closed||!canUseAi);
         if(!aiBusy)aiMode.value=result.ai?.enabled?'auto':'off';
         aiMode.disabled=closed||aiBusy;
-        el('ai-status').textContent=result.ai?.reason||'';
+        el('ai-status').textContent=result.ai?.reason||(channelEnabled?'':'Автоответы Telegram приостановлены.');
         if(closed)state.textContent='Заявка закрыта в Telegram. Ответить можно после нового обращения клиента.';
     }
     async function refresh() {
@@ -1614,6 +1639,7 @@ async function renderTelegram(root) {
         try {
             const result=await api('/api/telegram/threads');
             if(!active())return;
+            if(!channelBusy)showChannel(result.automaticAvailable===true);
             rows=result.data||[];el('list-status').textContent=result.ready?`Диалогов: ${rows.length}${rows.length===200?' (последние 200)':''}`:'Telegram ещё не подключён к этой базе.';
             drawList();if(selected)await loadChat();
         } catch(e){if(active())state.textContent=e.message;}
