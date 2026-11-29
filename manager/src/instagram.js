@@ -22,7 +22,9 @@ function credentials() {
 
 async function request(path, params = {}, signal = AbortSignal.timeout(15000), method = 'GET') {
     const { token } = credentials();
-    if (!/^\d+(?:\/[a-z_]+)?$/i.test(path)) throw new Error('Invalid Graph API path');
+    if (!/^[a-zA-Z0-9_-]{1,512}(?:\/[a-z_]+)?$/i.test(path)) {
+    throw new Error('Invalid Graph API path');
+}
     const url = new URL(`/${VERSION}/${path}`, HOST);
     const body = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
