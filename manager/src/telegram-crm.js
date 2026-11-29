@@ -90,8 +90,7 @@ async function getThread(db,id) {
             FROM telegram_crm_messages WHERE ticket_id=$1 ORDER BY id DESC LIMIT 200`,[id]),
         db.query(`SELECT id,body,actor,state,last_error,created_at,updated_at FROM telegram_crm_outbox WHERE ticket_id=$1 AND (state<>'sent' OR last_error IS NOT NULL) ORDER BY id DESC LIMIT 20`,[id])
     ]);
-    const {rows:[ai]}=await db.query('SELECT enabled,reason FROM telegram_crm_ai_modes WHERE ticket_id=$1',[id]);
-    return {ticket,messages:messages.rows.reverse(),outbox:outbox.rows,ai:ai||{enabled:false,reason:null}};
+    return {ticket,messages:messages.rows.reverse(),outbox:outbox.rows};
 }
 async function queueReply(db,id,body,dedupe,actor) {
     // Never use an arbitrary chat ID supplied by the browser. The destination is derived from the existing ticket.

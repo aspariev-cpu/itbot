@@ -32,8 +32,7 @@ function describeMessage(message) {
 
 async function recordMessage(db, ticketId, message, { origin, direction, privateId, groupId = null }) {
     if(origin==='group'&&direction==='outbound'){
-        await db.query("UPDATE telegram_crm_ai_modes SET enabled=false,revision=revision+1,reason='Разработчик взял диалог',updated_at=now() WHERE ticket_id=$1 AND enabled",[ticketId]);
-        await db.query("UPDATE telegram_crm_outbox SET state='cancelled',last_error='Разработчик взял диалог',updated_at=now() WHERE ticket_id=$1 AND actor='telegram-ai' AND state='queued'",[ticketId]);
+        await db.query("UPDATE telegram_crm_outbox SET state='cancelled',last_error='Клиенту уже ответили вручную',updated_at=now() WHERE ticket_id=$1 AND actor='telegram-ai' AND state='queued'",[ticketId]);
     }
     const content = describeMessage(message);
     const sentAt = Number.isFinite(Number(message.date)) && Number(message.date) > 0 ? new Date(Number(message.date) * 1000) : new Date();
@@ -67,10 +66,10 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
             await withClientLock(next.telegram_id, async db => {
                 await db.query(`UPDATE telegram_crm_outbox o SET state='cancelled',last_error='Условия автоответа изменились',updated_at=now()
                     WHERE o.id=$1 AND o.state='queued' AND o.actor='telegram-ai' AND NOT EXISTS (
-                        SELECT 1 FROM telegram_crm_ai_modes a JOIN telegram_crm_messages m ON m.ticket_id=a.ticket_id
-                        WHERE a.ticket_id=o.ticket_id AND a.enabled AND o.dedupe_key='telegram-ai:'||m.id::text
+                        SELECT 1 FROM tickets t JOIN telegram_crm_messages m ON m.ticket_id=t.id
+                        WHERE t.id=o.ticket_id AND t.status='new' AND o.dedupe_key='telegram-ai:'||m.id::text
                         AND m.direction='inbound' AND m.sent_at>now()-interval '10 minutes'
-                        AND NOT EXISTS (SELECT 1 FROM telegram_crm_messages x WHERE x.ticket_id=a.ticket_id AND x.id>m.id AND (x.direction='inbound' OR x.origin IN ('manager','group','ai')))
+                        AND NOT EXISTS (SELECT 1 FROM telegram_crm_messages x WHERE x.ticket_id=t.id AND x.id>m.id AND (x.direction='inbound' OR x.origin IN ('manager','group','ai')))
                     )`,[next.id]);
                 const { rows:[job] } = await db.query(`UPDATE telegram_crm_outbox o SET state='sending',updated_at=now()
                     FROM tickets t WHERE o.id=$1 AND o.state='queued' AND t.id=o.ticket_id AND t.status<>'closed'

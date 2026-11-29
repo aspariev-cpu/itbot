@@ -1662,21 +1662,6 @@ app.get('/api/telegram/threads/:id', requireAuth, requireRole('messaging'), asyn
     if(!thread)return res.status(404).json({error:'Диалог не найден.'});
     res.json(thread);
 });
-app.patch('/api/telegram/threads/:id/ai', requireAuth, requireRole('messaging'), requireRole('ai'), requireSameOrigin, async (req,res)=>{
-    const id=telegramCrm.ticketId(req.params.id),enabled=req.body?.enabled;
-    if(!id||typeof enabled!=='boolean')return res.status(400).json({error:'Некорректный режим ИИ.'});
-    if(!await telegramCrm.hasBotTables(pool))return res.status(404).json({error:'Telegram не подключён.'});
-    const saved=await directTransaction(pool,async db=>{
-        if (enabled && !(await telegramAuto.channelSettings(db, { lock: true })).enabled) return { channelDisabled: true };
-        if(!await telegramAuto.lockTicket(db,id))return null;
-        const mode=await telegramAuto.setMode(db,id,enabled);
-        if(mode)await db.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'telegram.ai.mode',$2)",[req.session.user.login,id]);
-        return mode;
-    });
-    if (saved?.channelDisabled) return res.status(409).json({ error: 'Автоответы Telegram приостановлены. Разрешите их в разделе Telegram.' });
-    if(!saved)return res.status(409).json({error:'Диалог закрыт или отсутствует.'});
-    res.json(saved);
-});
 app.post('/api/telegram/threads/:id/reply', requireAuth, requireRole('messaging'), requireSameOrigin, async (req,res)=>{
     const id=telegramCrm.ticketId(req.params.id),body=telegramCrm.cleanText(req.body?.text),dedupe=req.body?.idempotencyKey;
     if(!id||!body||!telegramCrm.validDedupe(dedupe))return res.status(400).json({error:'Укажите сообщение до 4000 символов.'});
@@ -1684,7 +1669,10 @@ app.post('/api/telegram/threads/:id/reply', requireAuth, requireRole('messaging'
     const saved=await directTransaction(pool,async db=>{
         if(!await telegramAuto.lockTicket(db,id))return null;
         const job=await telegramCrm.queueReply(db,id,body,dedupe,req.session.user.login);
-        if(job)await telegramAuto.setMode(db,id,false,'Менеджер взял диалог');
+        if (job?.state === 'queued') await db.query(
+            "UPDATE telegram_crm_outbox SET state='cancelled',last_error='Подготовлен ручной ответ',updated_at=now() " +
+            "WHERE ticket_id=$1 AND actor='telegram-ai' AND state='queued'", [id]
+        );
         if(job)await db.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'telegram.reply.queued',$2)",[req.session.user.login,String(job.id)]);
         return job;
     });

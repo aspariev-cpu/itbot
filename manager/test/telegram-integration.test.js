@@ -93,31 +93,32 @@ test('Telegram AI draft uses conversation and knowledge, does not queue delivery
     assert.equal((await db.query('SELECT count(*)::int AS n FROM telegram_crm_outbox')).rows[0].n,0);
 });
 
-test('Telegram auto ignores old history, claims only enabled new messages and queues once',async t=>{
+test('Telegram auto ignores history before activation and queues a fresh reply once',async t=>{
     const {db}=await setup(t);const row=await ticket(db);const auto=require('../src/telegram-auto');
-    const message=(id,text)=>bot.recordMessage(db,row.id,{message_id:id,date:Math.floor(Date.now()/1000),text},{origin:'client',direction:'inbound',privateId:id});
-    await message(101,'Старое сообщение');await auto.setMode(db,row.id,true);
+    const message=(id,text,date)=>bot.recordMessage(db,row.id,{message_id:id,date,text},{origin:'client',direction:'inbound',privateId:id});
+    await message(101,'Старое сообщение',Math.floor(Date.now()/1000)-60);
     let calls=0;const run=auto.createTelegramAuto({pool:db,transaction:fn=>fn(db),generate:async()=>{calls++;return {text:'{"reply":"Какая CRM нужна?","handoff":false}'};},knowledge:async()=>[],redact,wake:()=>{}});
     await run();assert.equal(calls,0);await message(102,'Нужна CRM');await run();await run();assert.equal(calls,1);
     const {rows:[job]}=await db.query('SELECT actor,state FROM telegram_crm_outbox');assert.equal(job.actor,'telegram-ai');assert.equal(job.state,'queued');
-    await auto.setMode(db,row.id,false);assert.equal((await db.query('SELECT state FROM telegram_crm_outbox')).rows[0].state,'cancelled');
+    await auto.setChannelEnabled(db,false);assert.equal((await db.query('SELECT state FROM telegram_crm_outbox')).rows[0].state,'cancelled');
 });
 
-test('Telegram automatically enrolls new threads and leaves older and manually handled threads alone', async t => {
+test('Telegram skips old messages and work assigned to a developer, and skips messages received during a pause', async t => {
     const { db } = await setup(t);
     const auto = require('../src/telegram-auto');
     const old = await ticket(db, '222000001');
     const fresh = await ticket(db, '222000002', 101);
     const handled = await ticket(db, '222000003', 102);
     await db.query("UPDATE tickets SET created_at=now()-interval '1 hour' WHERE id=$1", [old.id]);
-    const message = (row, id, origin, direction) => bot.recordMessage(db, row.id, {
-        message_id: id, date: Math.floor(Date.now()/1000), text: 'Интересует CRM'
+    const message = (row, id, origin, direction, date) => bot.recordMessage(db, row.id, {
+        message_id: id, date, text: 'Интересует CRM'
     }, { origin, direction, privateId:id });
-    await message(old, 101, 'client', 'inbound');
+    await message(old, 101, 'client', 'inbound', Math.floor(Date.now()/1000)-60);
     await message(fresh, 102, 'client', 'inbound');
     await message(handled, 103, 'client', 'inbound');
     await message(handled, 104, 'group', 'outbound');
     await message(handled, 105, 'client', 'inbound');
+    await db.query("UPDATE tickets SET status='working' WHERE id=$1", [handled.id]);
     let generated = 0;
     const run = auto.createTelegramAuto({
         pool: db, transaction: action => action(db), knowledge: async () => [], redact, wake: () => {},
@@ -147,9 +148,7 @@ test('Telegram automatically enrolls new threads and leaves older and manually h
 
 test('Telegram outbox sends the current AI reply and cancels a reply superseded by a newer message', async t => {
     const { db } = await setup(t);
-    const auto = require('../src/telegram-auto');
     const thread = await ticket(db);
-    await auto.setMode(db, thread.id, true);
     const incoming = async id => {
         await bot.recordMessage(db, thread.id, { message_id: id, date: Math.floor(Date.now()/1000), text: 'Нужна CRM' },
             { origin: 'client', direction: 'inbound', privateId: id });
@@ -182,7 +181,7 @@ test('Telegram outbox sends the current AI reply and cancels a reply superseded 
     ]);
 });
 
-test('Telegram auto replies without the CRM being opened, and reading the thread does not take it over', async t => {
+test('Telegram auto continues after a manual reply and stops only when the ticket is taken into work', async t => {
     const { db } = await setup(t);
     const row = await ticket(db);
     const auto = require('../src/telegram-auto');
@@ -191,17 +190,51 @@ test('Telegram auto replies without the CRM being opened, and reading the thread
         generate: async () => ({ text: '{"reply":"Чем помочь?","handoff":false}' })
     });
     const record = (id, origin, direction) => bot.recordMessage(db, row.id,
-        { message_id: id, text: 'Сообщение', date: Math.floor(Date.now()/1000) },
+        { message_id: id, text: 'Сообщение' },
         { origin, direction, privateId: id });
     await record(101, 'client', 'inbound');
     await run();
     assert.equal((await db.query("SELECT count(*)::int AS n FROM telegram_crm_outbox WHERE actor='telegram-ai'")).rows[0].n, 1);
-    assert.equal((await crm.getThread(db, row.id)).ai.enabled, true);
-    assert.equal((await crm.getThread(db, row.id)).ai.enabled, true);
+    assert.equal((await crm.getThread(db, row.id)).ticket.status, 'new');
 
     await record(102, 'group', 'outbound');
     await record(103, 'client', 'inbound');
     await run();
-    assert.equal((await crm.getThread(db, row.id)).ai.enabled, false);
-    assert.equal((await db.query("SELECT state FROM telegram_crm_outbox WHERE actor='telegram-ai'")).rows[0].state, 'cancelled');
+    assert.deepEqual((await db.query("SELECT state FROM telegram_crm_outbox WHERE actor='telegram-ai' ORDER BY id")).rows,
+        [{ state:'cancelled' }, { state:'queued' }]);
+    await db.query("UPDATE tickets SET status='working' WHERE id=$1", [row.id]);
+    const worker = bot.createOutboxWorker({
+        pool: db, groupId: '-1001', withClientLock: async (_id, action) => action(db),
+        logError: (_where, error) => { throw error; },
+        bot: { telegram: { sendMessage: async () => assert.fail('Taken ticket must not be sent an AI reply') } }
+    });
+    await worker();
+    await record(104, 'client', 'inbound');
+    await run();
+    assert.deepEqual((await db.query("SELECT state FROM telegram_crm_outbox WHERE actor='telegram-ai' ORDER BY id")).rows,
+        [{ state:'cancelled' }, { state:'cancelled' }]);
+});
+
+test('a model failure skips the current Telegram message without disabling the next inbound', async t => {
+    const { db } = await setup(t);
+    const row = await ticket(db);
+    const auto = require('../src/telegram-auto');
+    let calls = 0;
+    const run = auto.createTelegramAuto({
+        pool: db, transaction: action => action(db), knowledge: async () => [], redact, wake: () => {},
+        generate: async () => {
+            if (++calls === 1) throw new Error('Provider temporarily unavailable');
+            return { text: '{"reply":"Чем помочь?","handoff":false}' };
+        }
+    });
+    const incoming = id => bot.recordMessage(db, row.id, { message_id:id,text:'Вопрос' },
+        { origin:'client',direction:'inbound',privateId:id });
+    await incoming(101);
+    await run();
+    await run();
+    assert.equal(calls, 1);
+    await incoming(102);
+    await run();
+    assert.equal(calls, 2);
+    assert.equal((await db.query("SELECT count(*)::int n FROM telegram_crm_outbox WHERE actor='telegram-ai'")).rows[0].n, 1);
 });
