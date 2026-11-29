@@ -2,12 +2,13 @@ const VERSION = process.env.META_GRAPH_API_VERSION || 'v27.0';
 const HOST = 'https://graph.facebook.com';
 
 class InstagramApiError extends Error {
-    constructor(message, { status = 502, metaCode = null, transient = false } = {}) {
+    constructor(message, { status = 502, metaCode = null, metaSubcode = null, httpStatus = null, description = '', transient = false, uncertain = false } = {}) {
         super(message);
         this.name = 'InstagramApiError';
         this.status = status;
         this.metaCode = metaCode;
         this.transient = transient;
+        Object.assign(this, { metaSubcode,httpStatus,description,uncertain });
     }
 }
 
@@ -20,11 +21,28 @@ function credentials() {
     return { token, accountId };
 }
 
-async function request(path, params = {}, signal = AbortSignal.timeout(15000), method = 'GET') {
-    const { token } = credentials();
-    if (!/^[a-zA-Z0-9_-]{1,512}(?:\/[a-z_]+)?$/i.test(path)) {
-    throw new Error('Invalid Graph API path');
+function safeDescription(value, token) {
+    let text = typeof value === 'string' ? value : '';
+    for (const secret of [token,process.env.INSTAGRAM_ACCESS_TOKEN,process.env.INSTAGRAM_PAGE_ACCESS_TOKEN,
+        process.env.META_APP_SECRET,process.env.META_WEBHOOK_VERIFY_TOKEN].filter(Boolean)) {
+        text = text.split(secret).join('[секрет]');
+    }
+    return text.replace(/https?:\/\/[^\s<>"']+/gi,'[URL]')
+        .replace(/\b(?:bearer|access[_ ]?token|app[_ ]?secret|authorization|password)\s*[:=]?\s*[a-z0-9_.~+\/=-]{8,}/gi,'[секрет]')
+        .replace(/"[^"\r\n]*"|'[^'\r\n]{2,}'/g,'[значение]')
+        .replace(/\b[A-Za-z0-9_~+/=-]{35,}\b/g,'[значение]')
+        .replace(/\b[\w.%+-]+@[\w.-]+\.[a-z]{2,}\b/gi,'[email]')
+        .replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,280);
 }
+
+async function request(path, params = {}, signal = AbortSignal.timeout(15000), method = 'GET', options = {}) {
+    if (!/^v\d+\.\d+$/.test(VERSION)) {
+        throw new InstagramApiError('Некорректная версия Meta Graph API.', { status: 503 });
+    }
+    const token = options.token || credentials().token;
+    if (!/^[a-zA-Z0-9_-]{1,512}(?:\/[a-z_]+)?$/i.test(path)) {
+        throw new Error('Invalid Graph API path');
+    }
     const url = new URL(`/${VERSION}/${path}`, HOST);
     const body = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
@@ -33,23 +51,42 @@ async function request(path, params = {}, signal = AbortSignal.timeout(15000), m
         if (method === 'GET') url.searchParams.set(key, serialized);
         else body.set(key, serialized);
     }
-    const response = await fetch(url, {
+    const write = method !== 'GET';
+    let response;
+    try { response = await fetch(url, {
         method,
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}`, ...(method === 'GET' ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' }) },
-        body: method === 'GET' ? undefined : body,
+        headers: { Accept: 'application/json', Authorization: `Bearer ${token}`, ...(write ? { 'Content-Type': options.json ? 'application/json' : 'application/x-www-form-urlencoded' } : {}) },
+        body: write ? (options.json ? JSON.stringify(params) : body) : undefined,
         signal,
         redirect: 'error',
         cache: 'no-store'
-    });
+    }); } catch (error) {
+        const timedOut = signal.aborted || ['AbortError','TimeoutError'].includes(error?.name);
+        throw new InstagramApiError(timedOut ? 'Истекло время ожидания Meta.' : 'Сетевая ошибка при обращении к Meta.',
+            { status:timedOut ? 504 : 502, transient:!write, uncertain:write });
+    }
     let result;
-    try { result = await response.json(); } catch { throw new InstagramApiError('Meta вернула некорректный ответ.'); }
+    try { result = await response.json(); } catch {
+        throw new InstagramApiError('Meta вернула ответ без корректного JSON.', { httpStatus:response.status, uncertain:write });
+    }
     if (!response.ok || result?.error) {
         const meta = result?.error || {};
-        const status = response.status === 401 || meta.code === 190 ? 401 : response.status === 429 ? 429 : 502;
+        const metaCode = Number.isInteger(meta.code) ? meta.code : null;
+        const metaSubcode = Number.isInteger(meta.error_subcode) ? meta.error_subcode : null;
+        const limited = response.status === 429 || [4,17,32,613,80002].includes(metaCode);
+        const noControl = metaSubcode === 2534037;
+        const windowClosed = metaSubcode === 2018278;
+        const status = response.status === 401 || [102,190].includes(metaCode) ? 401 : limited ? 429 :
+            noControl || windowClosed || response.status === 403 || [10,200,294].includes(metaCode) ? 403 : 502;
         const message = status === 401 ? 'Токен Instagram недействителен или отозван.'
             : status === 429 ? 'Meta временно ограничила частоту запросов.'
-                : 'Не удалось получить данные от Instagram.';
-        throw new InstagramApiError(message, { status, metaCode: meta.code, transient: Boolean(meta.is_transient) });
+                : noControl ? 'Приложение не управляет этим диалогом в Meta Conversation Routing.'
+                : windowClosed ? 'Meta отклонила ответ за пределами разрешённого окна.'
+                : status === 403 ? 'Meta не разрешила операцию. Проверьте права и доступность получателя.' : 'Meta отклонила запрос Instagram.';
+        throw new InstagramApiError(message, { status,metaCode,metaSubcode,httpStatus:response.status,
+            description:safeDescription(meta.message,token),
+            transient:!write && Boolean(meta.is_transient || limited || response.status >= 500),
+            uncertain:write && (response.status >= 500 || Boolean(meta.is_transient && !limited)) });
     }
     return result;
 }
@@ -138,12 +175,16 @@ async function stories() {
 }
 
 async function checkConnection() {
+    const direct = directStatus();
     try {
         const data = await profile();
-        return { connected: true, username: data.username, checkedAt: new Date().toISOString() };
+        return { connected: true, direct, username: data.username, checkedAt: new Date().toISOString() };
     } catch (error) {
         const tokenRejected = error instanceof InstagramApiError && error.metaCode === 190;
-        return { connected: false, tokenRejected, message: error instanceof InstagramApiError
+        const meta = error instanceof InstagramApiError
+            ? { httpStatus: error.httpStatus, code: error.metaCode, subcode: error.metaSubcode, description: error.description }
+            : null;
+        return { connected: false, direct, tokenRejected, meta, message: error instanceof InstagramApiError
             ? error.message : 'Не удалось связаться с Instagram.', checkedAt: new Date().toISOString() };
     }
 }
@@ -164,20 +205,63 @@ async function conversationMessages(id, { after, limit = 30 } = {}) {
     return { data: result.data || [], paging: { next: Boolean(result.paging?.next), after: result.paging?.cursors?.after || null } };
 }
 
+function directConfiguration() {
+    const pageId = process.env.INSTAGRAM_PAGE_ID?.trim();
+    const pageToken = process.env.INSTAGRAM_PAGE_ACCESS_TOKEN?.trim();
+    const accountId = process.env.INSTAGRAM_ACCOUNT_ID;
+    const validAccount = /^\d{1,64}$/.test(accountId || '');
+    if (!pageId && !pageToken) {
+        const token = process.env.INSTAGRAM_ACCESS_TOKEN;
+        const missing = [];
+        if (!accountId) missing.push('INSTAGRAM_ACCOUNT_ID');
+        if (!token) missing.push('INSTAGRAM_ACCESS_TOKEN');
+        return { accountId, senderId: accountId, token, mode: 'unified', missing, configured: validAccount && Boolean(token) };
+    }
+    const missing = [];
+    if (!pageId) missing.push('INSTAGRAM_PAGE_ID');
+    if (!pageToken) missing.push('INSTAGRAM_PAGE_ACCESS_TOKEN');
+    if (!accountId) missing.push('INSTAGRAM_ACCOUNT_ID');
+    const validIds = validAccount && /^\d{1,64}$/.test(pageId || '') && pageId !== accountId;
+    return { accountId, senderId: pageId, token: pageToken, mode: 'facebook-page', missing, configured: missing.length === 0 && validIds };
+}
+
+function directStatus() {
+    const { configured, missing, mode } = directConfiguration();
+    return { configured, missing, mode };
+}
+
+async function sendDirect(recipientId, message) {
+    const { senderId, token, accountId, missing, configured, mode } = directConfiguration();
+    if (missing.length) {
+        throw new InstagramApiError('Для отправки Direct задайте в Render: ' + missing.join(', ') + '.', { status: 503 });
+    }
+    if (!configured) {
+        throw new InstagramApiError('Проверьте ID отправителя в настройках Instagram на Render.', { status: 503 });
+    }
+    if (recipientId === senderId || recipientId === accountId) {
+        throw new InstagramApiError('Для получателя укажите Instagram-scoped ID участника диалога.', {status:400});
+    }
+    const payload = { recipient: { id: recipientId }, message };
+    if (mode === 'facebook-page') payload.messaging_type = 'RESPONSE';
+    const result = await request(senderId + '/messages', payload,
+        AbortSignal.timeout(30000), 'POST', { json: true, token });
+    if (typeof result?.message_id !== 'string' || !result.message_id) {
+        throw new InstagramApiError('Ответ Meta не содержит подтверждённого ID сообщения.', {uncertain:true});
+    }
+    return result;
+}
 async function sendMessage(recipientId, text) {
-    const { accountId } = credentials();
-    if (!/^\d+$/.test(String(recipientId)) || typeof text !== 'string' || !text.trim() || text.length > 1000) {
+    if (typeof recipientId !== 'string' || !/^\d{1,64}$/.test(recipientId) || typeof text !== 'string' || !text.trim() || text.length > 1000) {
         throw new InstagramApiError('Проверьте получателя и текст сообщения.', { status: 400 });
     }
-    return request(`${accountId}/messages`, { recipient: { id: recipientId }, message: { text: text.trim() } }, AbortSignal.timeout(20000), 'POST');
+    return sendDirect(recipientId,{text:text.trim()});
 }
 
 async function sendMediaMessage(recipientId, mediaType, mediaUrl) {
-    const { accountId } = credentials();
     const type=String(mediaType||'').toLowerCase();
     let url;try{url=new URL(mediaUrl)}catch{throw new InstagramApiError('Не удалось подготовить файл для Direct.',{status:400})}
-    if(!/^\d+$/.test(String(recipientId))||!['image','video'].includes(type)||url.protocol!=='https:')throw new InstagramApiError('Проверьте получателя и медиафайл.',{status:400});
-    return request(`${accountId}/messages`,{recipient:{id:String(recipientId)},message:{attachment:{type,payload:{url:url.href}}}},AbortSignal.timeout(30000),'POST');
+    if(typeof recipientId!=='string'||!/^\d{1,64}$/.test(recipientId)||!['image','video'].includes(type)||url.protocol!=='https:'||url.username||url.password)throw new InstagramApiError('Проверьте получателя и медиафайл.',{status:400});
+    return sendDirect(recipientId,{attachment:{type,payload:{url:url.href}}});
 }
 
 async function comments(mediaId, { after, limit = 30 } = {}) {
@@ -208,9 +292,12 @@ async function createMediaContainer({ caption = '', mediaUrl, mediaType = 'IMAGE
     let url;
     try { url = new URL(mediaUrl); } catch { throw new InstagramApiError('Укажите публичный HTTPS URL медиафайла.', { status: 400 }); }
     if (url.protocol !== 'https:') throw new InstagramApiError('Instagram принимает медиа по HTTPS.', { status: 400 });
+    if ((type === 'IMAGE' || type === 'STORIES') && (mimeType === 'image/png' || (!mimeType && /\.png$/i.test(url.pathname)))) {
+        throw new InstagramApiError('Для публикации фотографий в Instagram используйте JPEG.', { status: 400 });
+    }
     if (type === 'STORIES') {
-        const detected=mimeType||(/\.(?:jpg|jpeg|png)$/i.test(url.pathname)?'image/jpeg':/\.mp4$/i.test(url.pathname)?'video/mp4':'');
-        if(!['image/jpeg','image/png','video/mp4'].includes(detected))throw new InstagramApiError('Для Stories используйте JPG, PNG или MP4.',{status:400});
+        const detected=mimeType||(/\.(?:jpg|jpeg)$/i.test(url.pathname)?'image/jpeg':/\.mp4$/i.test(url.pathname)?'video/mp4':'');
+        if(!['image/jpeg','video/mp4'].includes(detected))throw new InstagramApiError('Для Stories используйте JPEG или MP4.',{status:400});
         return request(`${accountId}/media`, { media_type:'STORIES', ...(detected==='video/mp4'?{video_url:url.href}:{image_url:url.href}) }, AbortSignal.timeout(20000), 'POST');
     }
     return request(`${accountId}/media`, {
@@ -223,7 +310,7 @@ async function createCarouselItem({ mediaUrl, mimeType }) {
     const { accountId } = credentials();
     let url;
     try { url = new URL(mediaUrl); } catch { throw new InstagramApiError('Для карусели нужны HTTPS URL.', { status: 400 }); }
-    if (url.protocol !== 'https:' || !['image/jpeg','image/png','video/mp4'].includes(mimeType)) throw new InstagramApiError('Карусель поддерживает JPG, PNG и MP4 по HTTPS.', { status: 400 });
+    if (url.protocol !== 'https:' || !['image/jpeg','video/mp4'].includes(mimeType)) throw new InstagramApiError('Карусель поддерживает JPEG и MP4 по HTTPS.', { status: 400 });
     return request(`${accountId}/media`, {
         is_carousel_item: true,
         ...(mimeType === 'video/mp4' ? { media_type: 'VIDEO', video_url: url.href } : { image_url: url.href })
@@ -247,4 +334,4 @@ async function publishContainer(id) {
     return request(`${accountId}/media_publish`, { creation_id: id }, AbortSignal.timeout(20000), 'POST');
 }
 
-module.exports = { InstagramApiError, profile, accountInsights, mediaPage, stories, checkConnection, conversations, conversationMessages, sendMessage, sendMediaMessage, comments, replyToComment, setCommentHidden, deleteComment, createMediaContainer, createCarouselItem, createCarouselContainer, mediaContainerStatus, publishContainer };
+module.exports = { InstagramApiError, profile, accountInsights, mediaPage, stories, checkConnection, directStatus, conversations, conversationMessages, sendMessage, sendMediaMessage, comments, replyToComment, setCommentHidden, deleteComment, createMediaContainer, createCarouselItem, createCarouselContainer, mediaContainerStatus, publishContainer };

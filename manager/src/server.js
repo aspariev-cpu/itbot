@@ -14,6 +14,7 @@ const OTPAuth = require('otpauth');
 const QRCode = require('qrcode');
 const { pool, migrate } = require('./db');
 const instagram = require('./instagram');
+const instagramWebhooks = require('./instagram-webhooks');
 const storage = require('./storage');
 const security = require('./security');
 const { readSimulation, simulationPrompt, readSimulationResult, findAiKnowledge } = require('./ai-simulation');
@@ -74,22 +75,23 @@ app.post('/webhooks/instagram', express.raw({ type: 'application/json', limit: '
     const signature = req.get('X-Hub-Signature-256') || '';
     if (!secret || !/^sha256=[a-f0-9]{64}$/i.test(signature)) return res.sendStatus(401);
     if (!Buffer.isBuffer(req.body) || !req.body.length) return res.sendStatus(400);
-    const expected = `sha256=${crypto.createHmac('sha256', secret).update(req.body).digest('hex')}`;
-    const a = Buffer.from(signature.toLowerCase());
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+    if (!instagramWebhooks.validSignature(req.body,signature,secret)) return res.sendStatus(401);
     let payload;
     try { payload = JSON.parse(req.body.toString('utf8')); } catch { return res.sendStatus(400); }
-    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.entry)) return res.sendStatus(400);
-    if (payload.object !== 'instagram') return res.sendStatus(200);
+    const envelopes = Array.isArray(payload) ? payload : [payload];
+    if (!envelopes.length || envelopes.some(item => !item || typeof item !== 'object' || !Array.isArray(item.entry))) {
+        return res.sendStatus(400);
+    }
+    const entries = envelopes.filter(item => item.object === 'instagram').flatMap(item => item.entry);
+    if (!entries.length) return res.sendStatus(200);
     const eventKey = crypto.createHash('sha256').update(req.body).digest('hex');
     try {
         await directTransaction(pool, async db => {
             const { rows: [saved] } = await db.query(
                 'INSERT INTO webhook_events(event_key,payload) VALUES($1,$2) ON CONFLICT(event_key) DO NOTHING RETURNING id',
-                [eventKey,payload]);
+                [eventKey,JSON.stringify(payload)]);
             if (saved) await db.query("INSERT INTO job_queue(kind,payload) VALUES('instagram_webhook',$1)",
-                [JSON.stringify({ eventId: saved.id, entry: payload.entry })]);
+                [JSON.stringify({ eventId: saved.id, entry: entries })]);
         });
         io.to('admins').emit('instagram:event', { receivedAt: new Date().toISOString() });
         return res.sendStatus(200);
@@ -177,9 +179,9 @@ app.post('/api/security/totp/verify',requireAuth,requireRole('settings'),require
 app.get('/api/instagram/profile', requireAuth, requireRole('read'), async (_req, res) => {
     try { const data=await instagram.profile();await pool.query(`INSERT INTO instagram_snapshots(account_id,followers_count,media_count,data)
         SELECT $1,$2,$3,$4 WHERE NOT EXISTS(SELECT 1 FROM instagram_snapshots WHERE account_id=$1 AND captured_at>now()-interval '1 hour')`,[data.id,data.followers_count??null,data.media_count??null,JSON.stringify({username:data.username})]);res.json(data); }
-    catch (error) { res.status(error.status || 502).json({ error: error.message }); }
+    catch (error) { instagramError(res,error); }
 });
-app.get('/api/instagram/account-insights',requireAuth,requireRole('read'),async(req,res)=>{try{const period=typeof req.query.period==='string'?req.query.period:'day',since=typeof req.query.since==='string'?req.query.since:undefined,until=typeof req.query.until==='string'?req.query.until:undefined;res.json(await instagram.accountInsights({period,since,until}))}catch(error){res.status(error.status||502).json({error:error.message})}});
+app.get('/api/instagram/account-insights',requireAuth,requireRole('read'),async(req,res)=>{try{const period=typeof req.query.period==='string'?req.query.period:'day',since=typeof req.query.since==='string'?req.query.since:undefined,until=typeof req.query.until==='string'?req.query.until:undefined;res.json(await instagram.accountInsights({period,since,until}))}catch(error){instagramError(res,error)}});
 app.get('/api/instagram/follower-history',requireAuth,requireRole('read'),async(_req,res)=>{const {rows}=await pool.query('SELECT captured_at,followers_count,media_count FROM instagram_snapshots WHERE account_id=$1 ORDER BY captured_at',[process.env.INSTAGRAM_ACCOUNT_ID]);res.json({data:rows})});
 app.get('/api/analytics/business',requireAuth,requireRole('read'),async(req,res)=>{
     const from=typeof req.query.from==='string'?req.query.from:'';
@@ -204,30 +206,42 @@ app.get('/api/analytics/business',requireAuth,requireRole('read'),async(req,res)
 });
 app.get('/api/instagram/media', requireAuth, requireRole('read'), async (req, res) => {
     try { res.json(await instagram.mediaPage({ after: typeof req.query.after === 'string' ? req.query.after : undefined, limit: req.query.limit })); }
-    catch (error) { res.status(error.status || 502).json({ error: error.message }); }
+    catch (error) { instagramError(res,error); }
 });
 app.get('/api/instagram/stories', requireAuth, requireRole('read'), async (_req,res)=>{
     try { res.json(await instagram.stories()); }
-    catch (error) { res.status(error.status || 502).json({ error: error.message }); }
+    catch (error) { instagramError(res,error); }
 });
 app.get('/api/instagram/status', requireAuth, async (_req, res) => res.json(await instagram.checkConnection()));
+app.get('/api/instagram/webhook-events', requireAuth, requireRole('settings'), async (_req,res) => {
+    const { rows } = await pool.query('SELECT kind,count(*)::int AS count,max(received_at) AS last_event FROM instagram_webhook_receipts GROUP BY kind');
+    const counts = new Map(rows.map(row => [row.kind,row]));
+    res.json({ data: instagramWebhooks.fields.map(kind => ({ kind,count:counts.get(kind)?.count || 0,
+        lastEvent:counts.get(kind)?.last_event ?? null })) });
+});
 app.get('/api/instagram/conversations', requireAuth, requireRole('messaging'), async (req, res) => {
     try {
         const result = await instagram.conversations({ after: typeof req.query.after === 'string' ? req.query.after : undefined, limit: req.query.limit });
         if (result.data.length) {
             for (const conv of result.data) {
-                const participant = conv.participants?.data?.find(p => String(p.id) !== process.env.INSTAGRAM_ACCOUNT_ID);
-                if (!participant) continue;
+                const parts = conv.participants?.data;
+                const owners = new Set([process.env.INSTAGRAM_ACCOUNT_ID,process.env.INSTAGRAM_PAGE_ID].filter(Boolean));
+                const participants = Array.isArray(parts) ? parts.filter(p => typeof p?.id === 'string' && /^\d{1,64}$/.test(p.id)) : [];
+                const recipients = participants.filter(p => !owners.has(p.id));
+                conv.recipient_id = participants.some(p => owners.has(p.id)) && recipients.length === 1 ? recipients[0].id : null;
+                if (!conv.recipient_id) continue;
+                const participant = recipients[0];
                 const publicName=participant.username||participant.name||null;
                 const client = await pool.query(`INSERT INTO clients(instagram_scoped_id,username,display_name,source)
                     VALUES($1,$2,$3,'instagram') ON CONFLICT(instagram_scoped_id) DO UPDATE SET username=coalesce(EXCLUDED.username,clients.username),display_name=coalesce(EXCLUDED.display_name,clients.display_name),last_contact_at=now(),updated_at=now() RETURNING id`, [String(participant.id), participant.username || null,publicName]);
                 await pool.query(`INSERT INTO conversations(ig_conversation_id,client_id,unread_count,last_message_at)
                     VALUES($1,$2,$3,$4) ON CONFLICT(ig_conversation_id) DO UPDATE SET client_id=EXCLUDED.client_id,unread_count=EXCLUDED.unread_count,last_message_at=EXCLUDED.last_message_at,updated_at=now()`, [conv.id, client.rows[0].id, Number(conv.unread_count || 0), conv.updated_time || null]);
-                await pool.query('UPDATE messages SET conversation_id=(SELECT id FROM conversations WHERE ig_conversation_id=$1) WHERE sender_id=$2 AND conversation_id IS NULL',[conv.id,String(participant.id)]);
+                await pool.query("UPDATE messages SET conversation_id=(SELECT id FROM conversations WHERE ig_conversation_id=$1) " +
+                    "WHERE (sender_id=$2 OR (direction='outbound' AND raw->>'recipientId'=$2)) AND conversation_id IS NULL",[conv.id,participant.id]);
             }
         }
         res.json(result);
-    } catch (error) { res.status(error.status || 502).json({ error: error.message }); }
+    } catch (error) { instagramError(res,error); }
 });
 app.get('/api/crm/managers',requireAuth,requireRole('messaging'),async(_req,res)=>{const {rows}=await pool.query("SELECT id,display_name,role FROM employees WHERE active=true ORDER BY display_name");res.json({data:rows})});
 app.get('/api/crm/assignees',requireAuth,requireRole('crm'),async(_req,res)=>{const {rows}=await pool.query("SELECT id,display_name,role FROM employees WHERE active=true ORDER BY display_name");res.json({data:rows})});
@@ -338,55 +352,165 @@ app.patch('/api/crm/conversations/:id', requireAuth, requireRole('messaging'), r
 
 app.post('/api/crm/conversations/:id/notes',requireAuth,requireRole('messaging'),requireRole('crm'),requireSameOrigin,async(req,res)=>{const text=typeof req.body?.body==='string'?req.body.body.trim():'';if(!text||text.length>10000)return res.status(400).json({error:'Введите внутреннюю заметку до 10 000 символов.'});const {rows}=await pool.query('INSERT INTO client_notes(client_id,author,body) SELECT client_id,$2,$3 FROM conversations WHERE ig_conversation_id=$1 AND client_id IS NOT NULL RETURNING *',[req.params.id,req.session.user.login,text]);if(!rows[0])return res.status(404).json({error:'Карточка клиента для диалога ещё не создана.'});res.status(201).json(rows[0])});
 app.get('/api/instagram/conversations/:id/messages',requireAuth,requireRole('messaging'),async(req,res)=>{
- try{const result=await instagram.conversationMessages(req.params.id,{after:typeof req.query.after==='string'?req.query.after:undefined,limit:req.query.limit});const {rows:[thread]}=await pool.query('SELECT id FROM conversations WHERE ig_conversation_id=$1',[req.params.id]);
-  if(thread){for(const m of result.data){if(!m.id)continue;const sender=String(m.from?.id||''),direction=sender===String(process.env.INSTAGRAM_ACCOUNT_ID)?'outbound':'inbound',attachments=m.attachments?.data||[];await pool.query(`INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,message_type,text,attachments,sent_at,raw) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(ig_message_id) DO UPDATE SET conversation_id=coalesce(messages.conversation_id,EXCLUDED.conversation_id)`,[String(m.id),thread.id,sender,direction,attachments.length?'attachment':'text',m.message||null,JSON.stringify(attachments),m.created_time?new Date(m.created_time):new Date(0),JSON.stringify(m)])}
-   const latest=result.data[0];if(latest)await pool.query('UPDATE conversations SET last_message_at=$2,last_message_preview=$3,updated_at=now() WHERE id=$1',[thread.id,latest.created_time?new Date(latest.created_time):new Date(),String(latest.message||'[Вложение]').slice(0,240)]);
-  }res.json(result)}catch(error){res.status(error.status||502).json({error:error.message})}
+    try {
+        const { rows:[thread] } = await pool.query(
+            'SELECT t.id,c.instagram_scoped_id AS participant FROM conversations t JOIN clients c ON c.id=t.client_id ' +
+            'WHERE t.ig_conversation_id=$1',[req.params.id]);
+        if (!thread) return res.status(404).json({error:'Диалог не синхронизирован или его участник не подтверждён.'});
+        const result = await instagram.conversationMessages(req.params.id,{
+            after:typeof req.query.after==='string'?req.query.after:undefined,limit:req.query.limit
+        });
+        const business = new Set([process.env.INSTAGRAM_ACCOUNT_ID,process.env.INSTAGRAM_PAGE_ID].filter(Boolean));
+        for (const message of result.data) {
+            if (typeof message?.id !== 'string' || !message.id) continue;
+            const sender = String(message.from?.id || '');
+            if (!business.has(sender) && sender !== thread.participant) continue;
+            const direction = business.has(sender) ? 'outbound' : 'inbound';
+            message.direction = direction;
+            const date = new Date(message.created_time);
+            const timestamp = Number.isFinite(date.getTime()) ? date : new Date(0);
+            const text = typeof message.message === 'string' ? message.message.replace(/\0/g,'') : null;
+            const attachments = Array.isArray(message.attachments?.data) ? message.attachments.data : [];
+            await pool.query(
+                'INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,message_type,text,attachments,sent_at,raw) ' +
+                'VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(ig_message_id) DO UPDATE SET ' +
+                'conversation_id=coalesce(messages.conversation_id,EXCLUDED.conversation_id)',
+                [message.id,thread.id,direction==='outbound'?process.env.INSTAGRAM_ACCOUNT_ID:sender,direction,
+                    attachments.length?'attachment':'text',text,JSON.stringify(attachments),timestamp,JSON.stringify(message)]);
+        }
+        result.data = result.data.filter(message => typeof message.direction === 'string');
+        const latest = result.data[0];
+        const date = new Date(latest?.created_time);
+        if (latest && Number.isFinite(date.getTime())) await pool.query(
+            'UPDATE conversations SET last_message_at=$2,last_message_preview=$3,updated_at=now() ' +
+            'WHERE id=$1 AND (last_message_at IS NULL OR last_message_at<=$2)',
+            [thread.id,date,typeof latest.message==='string'?latest.message.replace(/\0/g,'').slice(0,240):'[Вложение]']);
+        res.json(result);
+    } catch(error) { instagramError(res,error); }
 });
-async function prepareManualDirect(recipient) {
-    if (!/^\d+$/.test(recipient)) return false;
-    return directTransaction(pool, async db => {
-        const { rows: [client] } = await db.query('SELECT id FROM clients WHERE instagram_scoped_id=$1 FOR UPDATE', [recipient]);
-        const { rows: [inbound] } = await db.query(
-            "SELECT sent_at FROM messages WHERE sender_id=$1 AND direction='inbound' ORDER BY sent_at DESC,id DESC LIMIT 1",
-            [recipient]);
-        if (!inReplyWindow(inbound?.sent_at)) return false;
-        if (client) await directAi.takeOver(db, client.id);
-        return true;
-    });
+
+function instagramDiagnostic(error) {
+    if (!(error instanceof instagram.InstagramApiError) || error.httpStatus === null) return null;
+    return { httpStatus: error.httpStatus, code: error.metaCode, subcode: error.metaSubcode, description: error.description };
 }
 
-app.post('/api/instagram/messages', requireAuth, requireRole('messaging'), requireSameOrigin, async (req, res) => {
+function instagramError(res, error, uncertain = false) {
+    if (error instanceof instagram.InstagramApiError) return res.status(error.status).json({
+        error: error.message, uncertain: Boolean(uncertain || error.uncertain),
+        meta: instagramDiagnostic(error)
+    });
+    return res.status(502).json({ error: uncertain ? 'Результат отправки неизвестен. Проверьте переписку перед повтором.' :
+        'Операция Instagram не выполнена.', uncertain });
+}
+
+async function manualDirect(req, res, attachment) {
+    const { conversationId, recipientId, requestId } = req.body || {};
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (typeof conversationId !== 'string' || !/^[a-zA-Z0-9_-]{1,512}$/.test(conversationId) ||
+        typeof recipientId !== 'string' || !/^\d{1,64}$/.test(recipientId) ||
+        typeof requestId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)) {
+        return res.status(400).json({ error:'Укажите диалог, получателя и идентификатор попытки отправки.' });
+    }
+    let mime;
+    if (attachment) {
+        mime = req.file?.mimetype;
+        if (!['image/jpeg','image/png','video/mp4'].includes(mime)) return res.status(400).json({ error:'Выберите JPEG, PNG или MP4.' });
+        if (req.file.size > (mime === 'video/mp4' ? 25 : 8) * 1024 * 1024) {
+            return res.status(413).json({ error:'Вложение превышает разрешённый размер.' });
+        }
+    } else if (!text || text.length > 1000 || text.includes('\0')) {
+        return res.status(400).json({ error:'Введите текст длиной до 1000 символов.' });
+    }
+    const fingerprint = crypto.createHash('sha256').update(recipientId + '\0' + (mime || 'text') + '\0')
+        .update(attachment ? req.file.buffer : text).digest('hex');
+    let ownsReservation = false;
+    let attempted = false;
     try {
-        const recipient = String(req.body?.recipientId || ''); if (!await prepareManualDirect(recipient)) return res.status(403).json({error:'Нет подтверждённого входящего сообщения в 24-часовом окне Meta.'});
-        const result = await instagram.sendMessage(req.body?.recipientId, req.body?.text);
-        if(result.message_id||result.id){const {rows:[client]}=await pool.query('SELECT id FROM clients WHERE instagram_scoped_id=$1',[String(req.body.recipientId)]);const {rows:[thread]}=client?await pool.query('SELECT id FROM conversations WHERE client_id=$1 ORDER BY last_message_at DESC NULLS LAST LIMIT 1',[client.id]):{rows:[]};await pool.query("INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,message_type,text,sent_at,raw) VALUES($1,$2,$3,'outbound','text',$4,now(),$5) ON CONFLICT(ig_message_id) DO NOTHING",[String(result.message_id||result.id),thread?.id||null,process.env.INSTAGRAM_ACCOUNT_ID,String(req.body.text).slice(0,1000),JSON.stringify({recipientId:req.body.recipientId})]);if(thread)await pool.query('UPDATE conversations SET last_message_at=now(),last_message_preview=$2,updated_at=now() WHERE id=$1',[thread.id,String(req.body.text).slice(0,240)])}
-        await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'instagram.message.sent',$2)", [req.session.user.login, String(result.message_id || '')]);
-        res.status(201).json({ id: result.message_id });
-    } catch (error) { res.status(error.status || 502).json({ error: error.message }); }
-});
-app.post('/api/instagram/messages/attachment',requireAuth,requireRole('messaging'),requireSameOrigin,mediaUpload.single('file'),async(req,res)=>{
- if(!req.file)return res.status(400).json({error:'Выберите JPEG, PNG или MP4-файл до 100 МБ.'});
- const recipient=String(req.body?.recipientId||'');if(!/^\d+$/.test(recipient))return res.status(400).json({error:'Некорректный получатель сообщения.'});
- const maxBytes=req.file.mimetype==='video/mp4'?25*1024*1024:8*1024*1024;if(req.file.size>maxBytes)return res.status(413).json({error:req.file.mimetype==='video/mp4'?'Видео для Direct должно быть не больше 25 МБ.':'Изображение для Direct должно быть не больше 8 МБ.'});
- if (!await prepareManualDirect(recipient)) return res.status(403).json({error:'Нет подтверждённого входящего сообщения в 24-часовом окне Meta.'});
- const uploaded=await storage.upload(req.file),filename=String(req.file.originalname||'media').replace(/[\r\n"\\/]/g,'_').slice(0,180);let assetId;
- try{const {rows:[asset]}=await pool.query('INSERT INTO media_assets(object_key,public_url,original_name,mime_type,size_bytes,created_by) VALUES($1,NULL,$2,$3,$4,$5) RETURNING id',[uploaded.key,filename,uploaded.mime,req.file.size,req.session.user.login]);assetId=asset.id;}catch(error){await storage.remove(uploaded.key).catch(()=>{});throw error}
- try{const result=await instagram.sendMediaMessage(recipient,uploaded.mime==='video/mp4'?'video':'image',uploaded.url);const {rows:[client]}=await pool.query('SELECT id FROM clients WHERE instagram_scoped_id=$1',[recipient]);const {rows:[thread]}=client?await pool.query('SELECT id FROM conversations WHERE client_id=$1 ORDER BY last_message_at DESC NULLS LAST LIMIT 1',[client.id]):{rows:[]};if(result.message_id||result.id)await pool.query("INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,message_type,attachments,sent_at,raw) VALUES($1,$2,$3,'outbound','attachment',$4,now(),$5) ON CONFLICT(ig_message_id) DO NOTHING",[String(result.message_id||result.id),thread?.id||null,process.env.INSTAGRAM_ACCOUNT_ID,JSON.stringify([{type:uploaded.mime,assetId}]),JSON.stringify({recipientId:recipient,assetId})]);if(thread)await pool.query('UPDATE conversations SET last_message_at=now(),last_message_preview=$2,updated_at=now() WHERE id=$1',[thread.id,'[Вложение]']);await pool.query("INSERT INTO audit_log(actor,action,subject,details) VALUES($1,'instagram.message.attachment_sent',$2,$3)",[req.session.user.login,String(result.message_id||''),JSON.stringify({assetId,mimeType:uploaded.mime})]);res.status(201).json({id:result.message_id||result.id,assetId})}catch(error){res.status(error.status||502).json({error:error.message})}
-});
+        const reserved = await directTransaction(pool, async db => {
+            const { rows:[thread] } = await db.query(
+                'SELECT t.id,t.client_id FROM conversations t JOIN clients c ON c.id=t.client_id ' +
+                'WHERE t.ig_conversation_id=$1 AND c.instagram_scoped_id=$2 FOR UPDATE OF c', [conversationId,recipientId]);
+            if (!thread || recipientId === process.env.INSTAGRAM_ACCOUNT_ID || recipientId === process.env.INSTAGRAM_PAGE_ID) {
+                return { error:'Получатель не совпадает с сохранённым участником диалога.',status:400 };
+            }
+            const { rows:[previous] } = await db.query(
+                "SELECT * FROM instagram_send_attempts WHERE request_id=$1 OR (fingerprint=$2 AND state IN ('reserved','uncertain')) " +
+                'ORDER BY (request_id=$1) DESC LIMIT 1', [requestId,fingerprint]);
+            if (previous) {
+                if (previous.fingerprint !== fingerprint) return { error:'Идентификатор попытки уже использован.',status:409 };
+                if (previous.state === 'sent') return { receipt:previous.message_id };
+                if (previous.state === 'rejected') return { error:'Meta отклонила предыдущую попытку. Начните новую после исправления.',status:409 };
+                return { error:'Результат предыдущей отправки неизвестен. Проверьте переписку в Instagram.',status:409,uncertain:true };
+            }
+            const { rows:[inbound] } = await db.query(
+                "SELECT sent_at FROM messages WHERE sender_id=$1 AND direction='inbound' AND (conversation_id=$2 OR conversation_id IS NULL) " +
+                'ORDER BY sent_at DESC,id DESC LIMIT 1', [recipientId,thread.id]);
+            if (!inReplyWindow(inbound?.sent_at)) return { error:'Нет подтверждённого входящего сообщения в 24-часовом окне Meta.',status:403 };
+            const { rows } = await db.query(
+                "INSERT INTO instagram_send_attempts(request_id,fingerprint,state) VALUES($1,$2,'reserved') ON CONFLICT DO NOTHING RETURNING request_id",
+                [requestId,fingerprint]);
+            if (!rows.length) return { error:'Такая отправка уже выполняется.',status:409,uncertain:true };
+            await directAi.takeOver(db,thread.client_id);
+            return { threadId:thread.id };
+        });
+        if (reserved.error) return res.status(reserved.status).json({ error:reserved.error,uncertain:Boolean(reserved.uncertain) });
+        if (reserved.receipt) return res.json({ id:reserved.receipt,replayed:true });
+        ownsReservation = true;
+        let assetId, result;
+        if (attachment) {
+            const uploaded = await storage.upload(req.file);
+            try {
+                const { rows:[asset] } = await pool.query(
+                    'INSERT INTO media_assets(object_key,original_name,mime_type,size_bytes,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id',
+                    [uploaded.key,String(req.file.originalname || 'media').replace(/[\r\n\0"\\/]/g,'_').slice(0,180),uploaded.mime,req.file.size,req.session.user.login]);
+                assetId = asset.id;
+            } catch (error) { await storage.remove(uploaded.key).catch(() => {}); throw error; }
+            attempted = true;
+            result = await instagram.sendMediaMessage(recipientId,mime === 'video/mp4' ? 'video' : 'image',uploaded.url);
+        } else {
+            attempted = true;
+            result = await instagram.sendMessage(recipientId,text);
+        }
+        await directTransaction(pool, async db => {
+            await db.query("UPDATE instagram_send_attempts SET state='sent',message_id=$2,updated_at=now() WHERE request_id=$1",
+                [requestId,result.message_id]);
+            await db.query(
+                "INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,message_type,text,attachments,sent_at,raw) " +
+                "VALUES($1,$2,$3,'outbound',$4,$5,$6,now(),$7) ON CONFLICT(ig_message_id) DO NOTHING",
+                [result.message_id,reserved.threadId,process.env.INSTAGRAM_ACCOUNT_ID,attachment?'attachment':'text',text||null,
+                    JSON.stringify(attachment ? [{type:mime,assetId}] : []),JSON.stringify({recipientId,assetId})]);
+            await db.query('UPDATE conversations SET last_message_at=now(),last_message_preview=$2,updated_at=now() WHERE id=$1',
+                [reserved.threadId,attachment?'[Вложение]':text.slice(0,240)]);
+            await db.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'instagram.message.sent',$2)",[req.session.user.login,result.message_id]);
+        });
+        res.status(201).json({ id:result.message_id,assetId });
+    } catch (error) {
+        const uncertain = attempted && (!(error instanceof instagram.InstagramApiError) || error.uncertain);
+        if (ownsReservation) {
+            await pool.query("UPDATE instagram_send_attempts SET state=$2,updated_at=now() WHERE request_id=$1 AND state='reserved'",
+                [requestId,uncertain?'uncertain':'rejected']).catch(() => {});
+        }
+        instagramError(res,error,uncertain);
+    }
+}
+app.post('/api/instagram/messages', requireAuth, requireRole('messaging'), requireSameOrigin, (req,res) => manualDirect(req,res,false));
+app.post('/api/instagram/messages/attachment', requireAuth, requireRole('messaging'), requireSameOrigin, mediaUpload.single('file'),
+    (req,res) => manualDirect(req,res,true));
+
+
 app.get('/api/instagram/media/:id/comments', requireAuth, requireRole('moderate'), async (req, res) => {
     try { res.json(await instagram.comments(req.params.id, { after: typeof req.query.after === 'string' ? req.query.after : undefined, limit: req.query.limit })); }
-    catch (error) { res.status(error.status || 502).json({ error: error.message }); }
+    catch (error) { instagramError(res,error); }
 });
 app.post('/api/instagram/comments/:id/replies', requireAuth, requireRole('moderate'), requireSameOrigin, async (req, res) => {
     try {
         const result = await instagram.replyToComment(req.params.id, req.body?.text);
         await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'instagram.comment.replied',$2)", [req.session.user.login, req.params.id]);
         res.status(201).json(result);
-    } catch (error) { res.status(error.status || 502).json({ error: error.message }); }
+    } catch (error) { instagramError(res,error); }
 });
-app.post('/api/instagram/comments/:id/visibility',requireAuth,requireRole('moderate'),requireSameOrigin,async(req,res)=>{if(typeof req.body?.hidden!=='boolean')return res.status(400).json({error:'Укажите состояние видимости комментария.'});try{const result=await instagram.setCommentHidden(req.params.id,req.body.hidden);await pool.query("INSERT INTO audit_log(actor,action,subject,details) VALUES($1,'instagram.comment.visibility_changed',$2,$3)",[req.session.user.login,req.params.id,JSON.stringify({hidden:req.body.hidden})]);res.json(result)}catch(error){res.status(error.status||502).json({error:error.message})}});
-app.delete('/api/instagram/comments/:id',requireAuth,requireRole('moderate'),requireSameOrigin,async(req,res)=>{try{const result=await instagram.deleteComment(req.params.id);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'instagram.comment.deleted',$2)",[req.session.user.login,req.params.id]);res.json(result)}catch(error){res.status(error.status||502).json({error:error.message})}});
+app.post('/api/instagram/comments/:id/visibility',requireAuth,requireRole('moderate'),requireSameOrigin,async(req,res)=>{if(typeof req.body?.hidden!=='boolean')return res.status(400).json({error:'Укажите состояние видимости комментария.'});try{const result=await instagram.setCommentHidden(req.params.id,req.body.hidden);await pool.query("INSERT INTO audit_log(actor,action,subject,details) VALUES($1,'instagram.comment.visibility_changed',$2,$3)",[req.session.user.login,req.params.id,JSON.stringify({hidden:req.body.hidden})]);res.json(result)}catch(error){instagramError(res,error)}});
+app.delete('/api/instagram/comments/:id',requireAuth,requireRole('moderate'),requireSameOrigin,async(req,res)=>{try{const result=await instagram.deleteComment(req.params.id);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'instagram.comment.deleted',$2)",[req.session.user.login,req.params.id]);res.json(result)}catch(error){instagramError(res,error)}});
 app.get('/api/content/templates',requireAuth,requireRole('publish'),async(_req,res)=>{const {rows}=await pool.query('SELECT id,title,caption,media_type,created_at,updated_at FROM content_templates ORDER BY title');res.json({data:rows})});
 app.post('/api/content/templates',requireAuth,requireRole('publish'),requireSameOrigin,async(req,res)=>{const title=typeof req.body?.title==='string'?req.body.title.trim():'';const caption=typeof req.body?.caption==='string'?req.body.caption.slice(0,2200):'';const mediaType=String(req.body?.mediaType||'IMAGE').toUpperCase();if(!title||title.length>120||!['IMAGE','VIDEO','REELS','STORIES','CAROUSEL'].includes(mediaType))return res.status(400).json({error:'Укажите название и поддерживаемый тип шаблона.'});const {rows}=await pool.query('INSERT INTO content_templates(title,caption,media_type,created_by) VALUES($1,$2,$3,$4) RETURNING *',[title,caption,mediaType,req.session.user.login]);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'content.template.created',$2)",[req.session.user.login,String(rows[0].id)]);res.status(201).json(rows[0])});
 app.delete('/api/content/templates/:id',requireAuth,requireRole('publish'),requireSameOrigin,async(req,res)=>{const {rowCount}=await pool.query('DELETE FROM content_templates WHERE id=$1',[req.params.id]);if(!rowCount)return res.sendStatus(404);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'content.template.deleted',$2)",[req.session.user.login,String(req.params.id)]);res.json({ok:true})});
@@ -430,7 +554,7 @@ app.post('/api/content/drafts', requireAuth, requireRole('publish'), requireSame
     if(mediaType==='CAROUSEL'){
         if(keys.length<2||keys.length>10||urls.length)return res.status(400).json({error:'Карусель должна содержать от 2 до 10 файлов из медиатеки.'});
         const {rows:assets}=await pool.query('SELECT object_key,mime_type FROM media_assets WHERE object_key=ANY($1::text[])',[keys]);
-        if(assets.length!==keys.length||assets.some(x=>!['image/jpeg','image/png','video/mp4'].includes(x.mime_type)))return res.status(400).json({error:'Для карусели выберите существующие JPG, PNG или MP4 файлы.'});
+        if(assets.length!==keys.length||assets.some(x=>!['image/jpeg','video/mp4'].includes(x.mime_type)))return res.status(400).json({error:'Для карусели выберите существующие JPEG или MP4 файлы.'});
     }else if(keys.length+urls.length>1)return res.status(400).json({error:'Для одиночной публикации выберите один файл. Для нескольких используйте тип CAROUSEL.'});
     const { rows } = await pool.query("INSERT INTO content_items(caption,media_urls,media_keys,media_type,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *", [caption, JSON.stringify(urls),JSON.stringify(keys), mediaType, req.session.user.login]);
     res.status(201).json(rows[0]);
@@ -444,7 +568,7 @@ app.post('/api/content/:id/publish', requireAuth, requireRole('publish'), requir
         await pool.query("INSERT INTO job_queue(kind,payload,run_at) VALUES('publish_content',$1,now()+interval '1 second')",[JSON.stringify({contentId:draft.id,actor:req.session.user.login})]);
         await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'instagram.content.publish_queued',$2)",[req.session.user.login,String(draft.id)]);
         res.status(202).json({ status: 'queued' });
-    } catch (error) { await pool.query("UPDATE content_items SET status='failed',last_error='Публикация не поставлена в очередь' WHERE id=$1 AND status='publishing'",[req.params.id]).catch(()=>{});res.status(error.status || 502).json({ error: error.message }); }
+    } catch (error) { await pool.query("UPDATE content_items SET status='failed',last_error='Публикация не поставлена в очередь' WHERE id=$1 AND status='publishing'",[req.params.id]).catch(()=>{});instagramError(res,error); }
 });
 app.post('/api/content/:id/series', requireAuth, requireRole('publish'), requireSameOrigin, async (req, res) => {
     const input = req.body?.dates;
@@ -1357,6 +1481,7 @@ app.get('/api/system/status', requireAuth, requireRole('settings'), async (_req,
         version: require('../package.json').version,
         dataRetentionDays: Number(process.env.DATA_RETENTION_DAYS)||0,
         instagramConfigured: Boolean(process.env.INSTAGRAM_ACCESS_TOKEN && process.env.INSTAGRAM_ACCOUNT_ID),
+        instagramDirect: instagram.directStatus(),
         storageConfigured: Boolean(process.env.STORAGE_ENDPOINT && process.env.STORAGE_BUCKET && process.env.STORAGE_ACCESS_KEY && process.env.STORAGE_SECRET_KEY),
         telegramConfigured: Boolean(process.env.TELEGRAM_NOTIFICATION_BOT_TOKEN && process.env.TELEGRAM_NOTIFICATION_CHAT_ID),
         webhookConfigured: Boolean(process.env.META_WEBHOOK_VERIFY_TOKEN && process.env.META_APP_SECRET),
@@ -1380,7 +1505,7 @@ app.post('/api/system/check/:target', requireAuth, requireRole('settings'), requ
         if (target === 'instagram') {
             const result = await instagram.checkConnection();
             return report(result.connected, result.connected ? 'API ответил, токен принят.' : result.message,
-                { tokenRejected: Boolean(result.tokenRejected) });
+                { tokenRejected: Boolean(result.tokenRejected), meta: result.meta ?? null });
         }
         if (target === 's3') {
             await storage.checkBucket();
@@ -1510,10 +1635,12 @@ async function pruneRetainedData(){
  await pool.query('UPDATE conversations SET last_message_preview=NULL WHERE updated_at < now()-$1::interval',[interval]);
 }
 let workerBusy=false;
-async function failContentJob(job) {
-    const reason = job.payload.publishingAttempted
+async function failContentJob(job, error) {
+    const meta = instagramDiagnostic(error);
+    const definitive = error instanceof instagram.InstagramApiError && !error.uncertain;
+    const reason = job.payload.publishingAttempted && !definitive
         ? 'Meta не подтвердила результат. Проверьте Instagram вручную.'
-        : 'Публикация не выполнена. Проверьте медиа и подключение.';
+        : definitive ? error.message : 'Публикация не выполнена. Проверьте медиа и подключение.';
     await directTransaction(pool, async db => {
         const { rows } = await db.query(
             "UPDATE content_items SET status='failed',last_error=$2,updated_at=now() WHERE id=$1 " +
@@ -1524,7 +1651,7 @@ async function failContentJob(job) {
                 "INSERT INTO notifications(kind,title,body,source_key) VALUES('content','Ошибка публикации',$1,$2) ON CONFLICT(source_key) DO NOTHING",
                 [reason, 'publish-failed:' + job.id]);
             await db.query("INSERT INTO audit_log(actor,action,subject,details) VALUES('scheduler','instagram.content.failed',$1,$2)",
-                [String(job.payload.contentId), JSON.stringify({ reason })]);
+                [String(job.payload.contentId), JSON.stringify({ reason, meta })]);
         }
         await db.query("UPDATE job_queue SET state='failed',last_error=$2,updated_at=now() WHERE id=$1", [job.id, reason]);
     });
@@ -1668,7 +1795,7 @@ async function runOneJob(){
                 return;
             }
             if (activeJob.kind === 'publish_content') {
-                await failContentJob(activeJob);
+                await failContentJob(activeJob,error);
                 return;
             }
             if (activeJob.kind === 'direct_ai') await directAi.markUnfinished(activeJob.payload.inboundId);
@@ -1683,64 +1810,93 @@ async function runOneJob(){
         workerBusy=false;
     }
 }
-async function processInstagramEvent(payload){
-    const entries=Array.isArray(payload.entry)?payload.entry:[];
-    for(const entry of entries){
-        for (const event of Array.isArray(entry?.messaging) ? entry.messaging : []) {
-            const msg = event?.message;
-            if (typeof msg?.mid !== 'string' || !msg.mid || msg.mid.length > 255 || msg.is_echo || msg.is_deleted) continue;
-            const sender = String(event.sender?.id || '');
-            const recipient = String(event.recipient?.id || '');
-            const timestamp = Number(event.timestamp);
-            const date = new Date(timestamp > 0 && timestamp < 1e12 ? timestamp * 1000 : timestamp);
-            const sentAt = Number.isFinite(date.getTime()) && timestamp > 0 ? date : null;
-            const text = typeof msg.text === 'string' ? msg.text.slice(0, 10000).replace(/\0/g, '') : '';
-            const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
-            await directAi.ingest({ recipient, sender, inboundId: msg.mid, text, attachments, sentAt, raw: event });
-        }
-
-        for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
-            if (change?.field !== 'comments' || !process.env.INSTAGRAM_ACCOUNT_ID ||
-                String(entry.id) !== process.env.INSTAGRAM_ACCOUNT_ID) continue;
-            const value = change.value;
-            const id = String(value?.id || '');
-            const mediaId = String(value?.media?.id || value?.media_id || '');
-            const authorId = String(value?.from?.id || '');
-            if (!/^\d{1,64}$/.test(id) || !/^\d{1,64}$/.test(mediaId) ||
-                authorId === process.env.INSTAGRAM_ACCOUNT_ID) continue;
-            const username = typeof value.from?.username === 'string'
-                ? value.from.username.replace(/\0/g, '').slice(0,120) : null;
-            const text = typeof value.text === 'string' ? value.text.replace(/\0/g, '').slice(0,10000) : '';
-            const timeValue = value.timestamp ?? entry.time;
-            const numericTime = Number(timeValue);
-            const candidate = /^\d+$/.test(String(timeValue ?? ''))
-                ? new Date(numericTime < 1e12 ? numericTime * 1000 : numericTime) : new Date(timeValue);
-            const timestamp = Number.isFinite(candidate.getTime()) ? candidate : null;
-            await directTransaction(pool, async db => {
-                await db.query(
-                    'INSERT INTO ig_comments(ig_comment_id,media_id,username,text,timestamp,raw) VALUES($1,$2,$3,$4,$5,$6) ' +
-                    'ON CONFLICT(ig_comment_id) DO UPDATE SET text=EXCLUDED.text,updated_at=now()',
-                    [id,mediaId,username,text,timestamp,JSON.stringify(value)]);
-                await db.query(
-                    "INSERT INTO notifications(kind,title,body,source_key) VALUES('instagram.comment','Новый комментарий',$1,$2) ON CONFLICT(source_key) DO NOTHING",
-                    [redact(text).slice(0,240) || 'Откройте раздел комментариев.', 'comment:' + id]);
-                let clientId;
-                if (/^\d{1,64}$/.test(authorId)) {
-                    const { rows: [client] } = await db.query(
-                        "INSERT INTO clients(instagram_scoped_id,username,display_name,source) VALUES($1,$2,$2,'instagram') " +
-                        'ON CONFLICT(instagram_scoped_id) DO UPDATE SET username=coalesce(EXCLUDED.username,clients.username),' +
-                        'last_contact_at=now(),updated_at=now() RETURNING id', [authorId,username]);
-                    clientId = client.id;
-                }
-                const event = { commentId: id, clientId, occurredAt: timestamp };
-                await automation.enqueueAutomation(db, 'comment', id, event);
-                if (text.trim()) await automation.enqueueAutomation(db, 'keyword', 'comment:' + id, event);
+async function processInstagramEvent(payload) {
+    const account = process.env.INSTAGRAM_ACCOUNT_ID;
+    const page = process.env.INSTAGRAM_PAGE_ID;
+    const events = instagramWebhooks.normalizeEntries(payload.entry,account,page);
+    for (const event of events) {
+        const { type,value,sender,recipient,messageId,time } = event;
+        if (type === 'messages' && messageId && !value.message?.is_deleted && !value.message?.is_echo &&
+            !value.message?.is_self && !event.ownSender && event.ownRecipient) {
+            // Inbound ingestion is independently idempotent in its own transaction.
+            const processed = await pool.query('SELECT 1 FROM instagram_webhook_receipts WHERE event_key=$1',[event.key]);
+            if (processed.rows.length) continue;
+            await directAi.ingest({
+                recipient:account,sender,inboundId:messageId,sentAt:time,raw:value,
+                text:typeof value.message?.text === 'string' ? value.message.text.replace(/\0/g,'').slice(0,10000) : '',
+                attachments:Array.isArray(value.message?.attachments) ? value.message.attachments : []
             });
         }
-
+        await directTransaction(pool, async db => {
+            const { rows } = await db.query(
+                'INSERT INTO instagram_webhook_receipts(event_key,kind,target_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING event_key',
+                [event.key,type,messageId || String(value.comment_id || value.id || '').slice(0,512) || null]);
+            if (!rows.length) return;
+            if (type === 'comments' || type === 'live_comments') {
+                await persistInstagramComment(db,event,account);
+            } else if (type === 'message_edit' || (type === 'messages' && value.message?.is_deleted)) {
+                const edit = value.message_edit || value.edit || value.message || value;
+                if (!messageId || !sender || !time) return;
+                const deleted = type === 'messages';
+                if (!deleted && typeof edit.text !== 'string') return;
+                await db.query(
+                    "UPDATE messages SET text=CASE WHEN $2::boolean THEN NULL ELSE $3 END, " +
+                    "raw=raw||jsonb_build_object('meta_mutation_at',$4::text,'meta_deleted',$2::boolean) " +
+                    "WHERE ig_message_id=$1 AND (sender_id=$5 OR ($6::boolean AND direction='outbound' AND sender_id=$7)) " +
+                    "AND coalesce(raw->>'meta_mutation_at','') <= $4",
+                    [messageId,deleted,deleted?null:edit.text.replace(/\0/g,'').slice(0,10000),time.toISOString(),sender,event.ownSender,account]);
+            } else if (type === 'messages' && event.ownSender && !event.ownRecipient && /^\d+$/.test(recipient) && messageId) {
+                const text = typeof value.message?.text === 'string' ? value.message.text.replace(/\0/g,'').slice(0,10000) : '';
+                const attachments = Array.isArray(value.message?.attachments) ? value.message.attachments : [];
+                await db.query(
+                    "INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,message_type,text,attachments,sent_at,raw) " +
+                    "VALUES($1,(SELECT t.id FROM conversations t JOIN clients c ON c.id=t.client_id WHERE c.instagram_scoped_id=$2 ORDER BY t.last_message_at DESC NULLS LAST,t.id DESC LIMIT 1)," +
+                    "$3,'outbound',$4,$5,$6,$7,$8) ON CONFLICT(ig_message_id) DO NOTHING",
+                    [messageId,recipient,account,attachments.length?'attachment':'text',text||null,
+                        JSON.stringify(attachments),time||new Date(0),JSON.stringify({recipientId:recipient,source:'meta_echo'})]);
+            } else if ((type === 'standby' || type === 'messaging_handover') && event.ownRecipient && !event.ownSender && /^\d+$/.test(sender)) {
+                const transfer = value.pass_thread_control || value.take_thread_control;
+                // Standby is passive, and ownership changes never enable auto replies.
+                if (type === 'standby' || (transfer && String(transfer.new_owner_app_id||'') !== process.env.META_APP_ID)) {
+                    const { rows:[client] } = await db.query('SELECT id FROM clients WHERE instagram_scoped_id=$1 FOR UPDATE',[sender]);
+                    if (client) await directAi.takeOver(db,client.id);
+                }
+            }
+        });
     }
-    io.to('admins').emit('instagram:event',{receivedAt:new Date().toISOString()});
+    if (events.length) io.to('admins').emit('instagram:event', { receivedAt:new Date().toISOString() });
 }
+
+async function persistInstagramComment(db, event, account) {
+    const value = event.value;
+    const id = String(value.comment_id || value.id || '');
+    const mediaId = String(value.media?.id || value.media_id || '');
+    const authorId = String(value.from?.id || '');
+    const ownScopedId = String(value.from?.self_ig_scoped_id || '');
+    const parentId = /^\d{1,64}$/.test(String(value.parent_id || '')) ? String(value.parent_id) : null;
+    if (!/^\d{1,64}$/.test(id) || !/^\d{1,64}$/.test(mediaId) || authorId === account || (ownScopedId && ownScopedId === authorId)) return;
+    const username = typeof value.from?.username === 'string' ? value.from.username.replace(/\0/g,'').slice(0,120) : null;
+    const text = typeof value.text === 'string' ? value.text.replace(/\0/g,'').slice(0,10000) : '';
+    await db.query(
+        'INSERT INTO ig_comments(ig_comment_id,media_id,username,text,timestamp,raw,parent_comment_id) VALUES($1,$2,$3,$4,$5,$6,$7) ' +
+        'ON CONFLICT(ig_comment_id) DO UPDATE SET text=EXCLUDED.text,updated_at=now()',
+        [id,mediaId,username,text,event.time,JSON.stringify(value),parentId]);
+    await db.query(
+        "INSERT INTO notifications(kind,title,body,source_key) VALUES('instagram.comment','Новый комментарий',$1,$2) ON CONFLICT(source_key) DO NOTHING",
+        [redact(text).slice(0,240) || 'Откройте раздел комментариев.','comment:'+id]);
+    let clientId;
+    if (/^\d{1,64}$/.test(authorId)) {
+        const { rows:[client] } = await db.query(
+            "INSERT INTO clients(instagram_scoped_id,username,display_name,source) VALUES($1,$2,$2,'instagram') " +
+            'ON CONFLICT(instagram_scoped_id) DO UPDATE SET username=coalesce(EXCLUDED.username,clients.username),' +
+            'last_contact_at=now(),updated_at=now() RETURNING id',[authorId,username]);
+        clientId = client.id;
+    }
+    const input = {commentId:id,clientId,occurredAt:event.time};
+    await automation.enqueueAutomation(db,'comment',id,input);
+    if (text.trim()) await automation.enqueueAutomation(db,'keyword','comment:'+id,input);
+}
+
 if (require.main === module) {
     main().catch(() => { console.error('Application startup failed'); process.exit(1); });
     for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -1748,7 +1904,7 @@ if (require.main === module) {
     }
 }
 
-module.exports = { app };
+module.exports = { app, runOneJob };
 
 
 

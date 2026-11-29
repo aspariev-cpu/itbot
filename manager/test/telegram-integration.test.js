@@ -31,7 +31,8 @@ test('common schema remains additive and migration is idempotent',async t=>{
     await migrate({query:sql=>pg.exec(sql)});await pg.exec(bot.schema);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM tickets')).rows[0].n,1);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM ticket_messages')).rows[0].n,1);
-    assert.equal(bot.schema,fs.readFileSync(path.resolve(__dirname,'../src/telegram-crm-schema.sql'),'utf8'));
+    const managerSchema = fs.readFileSync(path.resolve(__dirname, '../src/telegram-crm-schema.sql'), 'utf8');
+    assert.equal(bot.schema.replace(/\r\n/g, '\n'), managerSchema.replace(/\r\n/g, '\n'));
     await crm.syncTelegram(db);await crm.syncTelegram(db);
     const {rows:[client]}=await db.query('SELECT id,source,telegram_id FROM clients');
     assert.equal(client.source,'telegram');assert.equal(String(client.telegram_id),String(row.telegram_id));

@@ -1,13 +1,13 @@
 # ITCherkessk Manager
 
-Отдельная Instagram CRM для `@itcherkessk`. Этот каталог предназначен для собственного GitHub-репозитория, отдельной базы Neon и отдельного Render Web Service. Существующий ITCherkesskBOT, его мини-приложение, PostgreSQL и Telegram webhook не используются и не изменяются.
+CRM для Instagram `@itcherkessk` и Telegram. Manager работает из каталога `manager/` этого репозитория в собственном сервисе Render. Telegram-бот и Mini App работают из корня. Обмен с Telegram CRM использует общую базу Neon PostgreSQL.
 
 ## Что реализовано
 
 - Русскоязычный адаптивный интерфейс со светлой и тёмной темами, глобальным поиском и рабочими страницами обзора, публикаций, аналитики, Direct, комментариев, клиентов, заявок, сделок, расписания, медиатеки, AI-черновиков, базы знаний, сотрудников, уведомлений, журнала, подключений и состояния системы.
 - Вход владельца через переменные окружения, хеширование паролей scrypt, ограничение попыток входа, PostgreSQL-сессии, роли и блокировка сотрудников, TOTP 2FA с AES-256-GCM шифрованием секрета.
 - Серверный Graph API клиент на системном токене, профиль аккаунта, account insights по периодам, постраничная загрузка публикаций, метрики публикаций, получение Direct/комментариев, ответы на сообщения и комментарии по явному действию сотрудника.
-- Черновики и официальная публикация Meta через media container: одиночные фото/видео, Reels, Stories и карусели из 2–10 JPEG/PNG/MP4. Запланированные публикации исполняются PostgreSQL очередью; очередь хранит дочерние контейнеры, чтобы не создавать их повторно при опросе статуса.
+- Черновики и официальная публикация Meta через media container: одиночные фото/видео, Reels, Stories и карусели из 2–10 JPEG/MP4. Запланированные публикации исполняются PostgreSQL очередью; очередь хранит дочерние контейнеры, чтобы не создавать их повторно при опросе статуса.
 - Webhook GET-проверка и POST-проверка `X-Hub-Signature-256`; события сначала сохраняются с дедупликацией и обрабатываются фоновой очередью.
 - Автоматизации на новые Direct-сообщения и комментарии: фильтр по ключевому слову, внутреннее/Telegram-уведомление, создание заявки или передача менеджеру. Сценарии выключены при создании; автоматическая отправка Instagram-сообщений не выполняется.
 - CRM-клиенты, заметки, заявки, стадии сделок, аудит; приватная S3-совместимая загрузка JPEG/PNG/MP4 с подписанными URL.
@@ -18,7 +18,7 @@
 
 ## Развёртывание в Render
 
-Локальный запуск для проекта не требуется. Подключите отдельный репозиторий к Render, используйте Node runtime, Build Command `npm ci`, Start Command `npm start` и Health Check Path `/health`. Версия Node.js 24 задана в `package.json`. Подключите отдельную Neon PostgreSQL базу; не используйте `DATABASE_URL` существующего ITCherkesskBOT. Миграции приложения создают его собственные таблицы и поля.
+Сервис `itcherkessk-manager` использует ветку `main` репозитория `itbot`, Root Directory `manager`, Build Command `npm ci`, Start Command `npm start` и Health Check Path `/health`. Версия Node.js 24 задана в `package.json`. Сервис `itbot` использует пустой Root Directory, Build Command `npm install` и Start Command `npm start`. Параметры общей базы и обмена описаны в [инструкции Telegram CRM](../INTEGRATION.md).
 
 Для проверки в Node.js 24 установите зависимости командой `npm ci --include=dev`. Доступны `npm run check`, `npm test` и `npm audit --omit=dev`. Тесты запускают временную PostgreSQL в памяти и подменяют ответы AI и Meta. Для проверок не нужны отдельный сервер БД или секреты.
 
@@ -80,13 +80,13 @@ S3-совместимое хранилище подключается через
 
 ## Neon и Render
 
-Создайте отдельную Neon базу и сохраните её connection string как `DATABASE_URL` (`DB_SSL=true`). `render.yaml` задаёт шаблон сервиса, но не создаёт Neon или GitHub репозиторий. Для надёжного исполнения очередей и webhook используйте Render-план, который не засыпает.
+Оба сервиса используют существующую Neon PostgreSQL, указанную в `DATABASE_URL`. Для подключения в production задаётся `DB_SSL=true`. `render.yaml` служит шаблоном Manager. Текущие параметры развёртывания хранятся в настройках двух действующих сервисов Render.
 
 ### Переменные Render
 
 Обязательные для запуска:
 
-- `DATABASE_URL` — connection string отдельной Neon базы.
+- `DATABASE_URL` — строка подключения к общей Neon базе Telegram и Manager.
 - `DB_SSL=true` — проверка сертификата и имени сервера PostgreSQL. В production приложение применяет `sslmode=verify-full` также к URL Neon с `sslmode=require`.
 - `APP_URL` — публичный HTTPS адрес этого Render сервиса без пути и параметров, например `https://your-manager.onrender.com`.
 - `SESSION_SECRET` — случайная строка не короче 32 символов.
@@ -98,6 +98,13 @@ S3-совместимое хранилище подключается через
 - `INSTAGRAM_ACCESS_TOKEN` — системный токен, хранить только как секрет Render.
 - `INSTAGRAM_ACCOUNT_ID=17841449292481728`.
 - `META_GRAPH_API_VERSION=v27.0`.
+
+По умолчанию Direct использует Unified Login и существующие `INSTAGRAM_ACCOUNT_ID` и `INSTAGRAM_ACCESS_TOKEN`. Для перехода на отправку Direct через Facebook Login задайте две переменные сервиса Manager:
+
+- `INSTAGRAM_PAGE_ID` — числовой ID Facebook Page, связанной с `@itcherkessk`.
+- `INSTAGRAM_PAGE_ACCESS_TOKEN` — Page access token этой страницы, выданный приложению ITCherkesskBOT с правом обработки сообщений.
+
+См. [получение токена, права и проверку после Deploy](INSTAGRAM_AUDIT.md). В режиме Facebook Login токен страницы используется для отправки Direct. Для фото и видео из панели также требуется приватное S3-совместимое хранилище.
 
 Для Meta Webhooks задайте `META_APP_SECRET` и случайный `META_WEBHOOK_VERIFY_TOKEN`, затем настройте callback `${APP_URL}/webhooks/instagram` в Meta. Самостоятельный Manager использует системный токен и не запускает OAuth; существующий Unified Login основного ITCherkesskBOT находится в отдельном проекте и здесь не изменяется. `META_APP_ID` приведён для соответствия существующему приложению Meta.
 

@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 
 process.env.INSTAGRAM_ACCESS_TOKEN = 'test-token-never-real';
 process.env.INSTAGRAM_ACCOUNT_ID = '17841449292481728';
+process.env.INSTAGRAM_PAGE_ID = '1234567890';
+process.env.INSTAGRAM_PAGE_ACCESS_TOKEN = 'page-only-fixture-token';
 process.env.META_GRAPH_API_VERSION = 'v27.0';
 const instagram = require('../src/instagram');
 
@@ -20,6 +22,38 @@ test('profile request uses server-side Bearer token and configured Instagram ID'
     assert.equal(seen.url.pathname, '/v27.0/17841449292481728');
     assert.equal(seen.url.searchParams.has('access_token'), false);
     assert.equal(seen.options.headers.Authorization, 'Bearer test-token-never-real');
+});
+
+test('Unified Login sends through the Instagram account with the system token when Page credentials are absent', async t => {
+    for (const name of ['INSTAGRAM_PAGE_ID', 'INSTAGRAM_PAGE_ACCESS_TOKEN']) {
+        const value = process.env[name];
+        delete process.env[name];
+        t.after(() => { process.env[name] = value; });
+    }
+    const fetch = t.mock.method(global, 'fetch', async (url, options) => {
+        assert.equal(options.headers.Authorization, 'Bearer test-token-never-real');
+        if (options.method === 'POST') {
+            assert.equal(new URL(url).pathname, '/v27.0/17841449292481728/messages');
+            assert.deepEqual(JSON.parse(options.body), { recipient: { id: '987' }, message: { text: 'Привет!' } });
+            return Response.json({ message_id: 'unified-example' });
+        }
+        assert.equal(new URL(url).pathname, '/v27.0/17841449292481728');
+        return Response.json({ username: 'itcherkessk' });
+    });
+    assert.equal((await instagram.sendMessage('987', 'Привет!')).message_id, 'unified-example');
+    const status = await instagram.checkConnection();
+    assert.equal(status.connected, true);
+    assert.deepEqual(status.direct, { mode: 'unified', configured: true, missing: [] });
+    assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('incomplete Facebook Login credentials fail before any Graph request', async t => {
+    const token = process.env.INSTAGRAM_PAGE_ACCESS_TOKEN;
+    delete process.env.INSTAGRAM_PAGE_ACCESS_TOKEN;
+    t.after(() => { process.env.INSTAGRAM_PAGE_ACCESS_TOKEN = token; });
+    const fetch = t.mock.method(global, 'fetch', async () => { throw new Error('Unexpected Graph request'); });
+    await assert.rejects(instagram.sendMessage('987', 'Привет!'), { status: 503, message: /INSTAGRAM_PAGE_ACCESS_TOKEN/ });
+    assert.equal(fetch.mock.callCount(), 0);
 });
 
 test('media pagination returns only Meta cursor and includes insights', async t => {
@@ -53,8 +87,10 @@ test('Direct send uses POST body and does not put the token in the URL', async t
     const result = await instagram.sendMessage('987','Здравствуйте');
     assert.equal(result.message_id,'456');
     assert.equal(seen.options.method,'POST');
+    assert.equal(seen.url.pathname,'/v27.0/1234567890/messages');
+    assert.equal(seen.options.headers.Authorization,'Bearer page-only-fixture-token');
     assert.equal(seen.url.searchParams.has('access_token'),false);
-    assert.match(String(seen.options.body),/recipient/);
+    assert.deepEqual(JSON.parse(seen.options.body),{recipient:{id:'987'},messaging_type:'RESPONSE',message:{text:'Здравствуйте'}});
 });
 
 test('media container rejects a non-HTTPS URL before contacting Meta', async () => {
@@ -96,9 +132,12 @@ test('Stories media is submitted with STORIES type and suitable media field', as
     t.after(() => { global.fetch = original; });
     let sent;
     global.fetch=async(url,options)=>{sent=options.body;return{ok:true,json:async()=>({id:'story-container'})}};
-    await instagram.createMediaContainer({mediaUrl:'https://cdn.example.test/story.png?sig=private',mediaType:'STORIES',mimeType:'image/png'});
+    await assert.rejects(instagram.createMediaContainer({mediaUrl:'https://cdn.example.test/story.png',mediaType:'STORIES',mimeType:'image/png'}),
+        { status:400, message:/JPEG/ });
+    assert.equal(sent,undefined);
+    await instagram.createMediaContainer({mediaUrl:'https://cdn.example.test/story.jpg?sig=private',mediaType:'STORIES',mimeType:'image/jpeg'});
     assert.equal(sent.get('media_type'),'STORIES');
-    assert.equal(sent.get('image_url'),'https://cdn.example.test/story.png?sig=private');
+    assert.equal(sent.get('image_url'),'https://cdn.example.test/story.jpg?sig=private');
 });
 
 
@@ -116,18 +155,60 @@ test('Stories listing uses the official user stories edge and enriches returned 
 });
 
 
-test('Direct media attachment uses the Instagram messages edge and server supplied HTTPS URL', async t => {
+test('Direct image and video use the Page edge and server supplied HTTPS URL', async t => {
     const original = global.fetch;
     t.after(() => { global.fetch = original; });
     let seen;
     global.fetch=async(url,options)=>{seen={url:new URL(url),options};return{ok:true,json:async()=>({message_id:'media-42'})}};
     const result=await instagram.sendMediaMessage('987','image','https://storage.example.test/signed.jpg?temporary=secret');
     assert.equal(result.message_id,'media-42');
-    assert.equal(seen.url.pathname,'/v27.0/17841449292481728/messages');
+    assert.equal(seen.url.pathname,'/v27.0/1234567890/messages');
     assert.equal(seen.url.searchParams.has('access_token'),false);
-    const body=new URLSearchParams(seen.options.body);
-    assert.deepEqual(JSON.parse(body.get('recipient')),{id:'987'});
-    assert.deepEqual(JSON.parse(body.get('message')),{attachment:{type:'image',payload:{url:'https://storage.example.test/signed.jpg?temporary=secret'}}});
+    const body=JSON.parse(seen.options.body);
+    assert.deepEqual(body.recipient,{id:'987'});
+    assert.equal(body.messaging_type,'RESPONSE');
+    assert.deepEqual(body.message,{attachment:{type:'image',payload:{url:'https://storage.example.test/signed.jpg?temporary=secret'}}});
+    await instagram.sendMediaMessage('987','video','https://storage.example.test/video.mp4');
+    assert.equal(JSON.parse(seen.options.body).message.attachment.type,'video');
+});
+
+test('definitive Graph errors keep HTTP status, code and subcode while removing secrets', async t => {
+    t.mock.method(global,'fetch',async () => Response.json({error:{
+        code:100,error_subcode:2534037,message:'Page page-only-fixture-token: https://example.test/?access_token=supersecret'
+    }},{status:400}));
+    await assert.rejects(instagram.sendMessage('987','Тест'),error => {
+        assert.equal(error.status,403);
+        assert.equal(error.httpStatus,400);
+        assert.equal(error.metaCode,100);
+        assert.equal(error.metaSubcode,2534037);
+        assert.equal(error.uncertain,false);
+        assert.doesNotMatch(error.description,/page-only-fixture-token|supersecret/);
+        return true;
+    });
+});
+
+test('20x without a Meta message ID and network/timeout failures are ambiguous, with no second POST', async t => {
+    for (const mode of ['empty','network','timeout','upstream']) {
+        let calls = 0;
+        const mock = t.mock.method(global,'fetch',async () => {
+            calls++;
+            if (mode === 'empty') return Response.json({});
+            if (mode === 'upstream') return Response.json({error:{code:2}},{status:503});
+            const error = new Error('fixture');
+            error.name = mode === 'timeout' ? 'TimeoutError' : 'TypeError';
+            throw error;
+        });
+        await assert.rejects(instagram.sendMessage('987','Тест'),error => error.uncertain === true);
+        assert.equal(calls,1);
+        mock.mock.restore();
+    }
+});
+
+test('self IDs, lossy numeric IDs and non-HTTPS attachments are rejected without contacting Meta', async t => {
+    const fetch = t.mock.method(global,'fetch',async () => { throw Error('Unexpected fetch'); });
+    for (const id of ['17841449292481728','1234567890',987]) await assert.rejects(instagram.sendMessage(id,'test'),{status:400});
+    await assert.rejects(instagram.sendMediaMessage('987','video','http://example.test/a.mp4'),{status:400});
+    assert.equal(fetch.mock.callCount(),0);
 });
 
 test('account insights query uses official metrics and preserves returned periods and missing values', async t => {

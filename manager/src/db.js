@@ -102,6 +102,18 @@ async function migrate(db = pool) {
             created_by TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS messages_conversation_time_idx ON messages(conversation_id,sent_at DESC);
+        CREATE TABLE IF NOT EXISTS instagram_send_attempts (
+            request_id UUID PRIMARY KEY, fingerprint TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('reserved','sent','rejected','uncertain')),
+            message_id TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE TABLE IF NOT EXISTS instagram_webhook_receipts (
+            event_key CHAR(64) PRIMARY KEY, kind TEXT NOT NULL, target_id TEXT,
+            received_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS instagram_webhook_kind_idx ON instagram_webhook_receipts(kind,received_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS instagram_send_pending_idx ON instagram_send_attempts(fingerprint)
+            WHERE state IN ('reserved','uncertain');
         CREATE INDEX IF NOT EXISTS messages_inbound_sender_idx ON messages(sender_id,sent_at DESC,id DESC)
             WHERE direction='inbound';
         CREATE INDEX IF NOT EXISTS messages_outbound_recipient_idx ON messages((raw->>'recipientId'),sent_at DESC)

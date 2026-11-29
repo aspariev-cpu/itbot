@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
+const { createHmac, randomUUID } = require('node:crypto');
 const { PGlite } = require('@electric-sql/pglite');
 const { migrate, pool } = require('../src/db');
 const { readSimulation, simulationPrompt, readSimulationResult, findAiKnowledge } = require('../src/ai-simulation');
@@ -70,7 +71,12 @@ test('authenticated simulation uses the selected provider, shares AI limits and 
         DATABASE_URL: 'postgresql://unused.invalid/manager', SESSION_SECRET: 'local-ephemeral-test-secret-32-bytes',
         DATA_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString('base64'), GROQ_API_KEY: 'test-key', AI_CONFIRMED_FREE_PROVIDERS: 'groq',
         AI_DAILY_REQUEST_LIMIT: '2', AI_MONTHLY_TOKEN_LIMIT: '0', AI_FREE_ONLY: 'true',
-        AI_ALLOW_FALLBACK_DATA: 'true', AI_FALLBACK_PROVIDERS: 'gemini'
+        AI_PROVIDER: 'groq', AI_MODEL: 'test-model',
+        AI_ALLOW_FALLBACK_DATA: 'true', AI_FALLBACK_PROVIDERS: 'gemini',
+        INSTAGRAM_ACCOUNT_ID: '17841449292481728', INSTAGRAM_PAGE_ID: '101010',
+        INSTAGRAM_PAGE_ACCESS_TOKEN: 'page-token-fixture', META_APP_SECRET: 'webhook-secret-fixture',
+        INSTAGRAM_ACCESS_TOKEN: 'system-token-fixture',
+        AI_AUTO_REPLY_ENABLED: 'false', TELEGRAM_NOTIFICATION_BOT_TOKEN: '', TELEGRAM_NOTIFICATION_CHAT_ID: ''
     };
     const prior = new Map(Object.keys(values).map(key => [key, process.env[key]]));
     Object.assign(process.env, values);
@@ -83,20 +89,44 @@ test('authenticated simulation uses the selected provider, shares AI limits and 
 
     const nativeFetch = global.fetch;
     const prompts = [];
+    const directCalls = [];
+    let publishAttempts = 0;
     t.mock.method(global, 'fetch', async (url, options) => {
+        if (url instanceof URL && url.origin === 'https://graph.facebook.com') {
+            if (url.pathname.endsWith('/70101')) return Response.json({ id: '70101', status_code: 'FINISHED' });
+            if (url.pathname.endsWith('/media_publish')) {
+                assert.equal(options.headers.Authorization, 'Bearer system-token-fixture');
+                assert.equal(options.body.get('creation_id'), '70101');
+                publishAttempts++;
+                throw new DOMException('Timeout', 'TimeoutError');
+            }
+            assert.match(url.pathname, /^\/v\d+\.\d+\/101010\/messages$/);
+            assert.equal(options.headers.Authorization, 'Bearer page-token-fixture');
+            const payload = JSON.parse(options.body);
+            directCalls.push(payload);
+            if (payload.message.text === 'Ответ с тайм-аутом') throw new DOMException('Timeout', 'TimeoutError');
+            return Response.json({ message_id: 'sent-by-meta-fixture' });
+        }
         if (url === 'https://api.groq.com/openai/v1/models') {
             return Response.json({ data: [{ id: 'test-model' }] });
         }
         assert.equal(url, 'https://api.groq.com/openai/v1/chat/completions');
         const request = JSON.parse(options.body);
         prompts.push(request.messages[1].content);
+        const answer = request.messages[1].content.includes('Сделайте интеграцию с календарём')
+            ? { reply: 'Уточните число менеджеров', handoff: false, lead: {
+                title: 'Интеграция календаря', description: 'Настроить календарь', category: 'Интеграция API',
+                evidence: 'Сделайте интеграцию с календарём'
+            } }
+            : { reply: 'Какие отчёты нужны?', request: null };
         return Response.json({
-            choices: [{ message: { content: JSON.stringify({ reply: 'Какие отчёты нужны?', request: null }) } }],
+            choices: [{ message: { content: JSON.stringify(answer) } }],
             usage: { prompt_tokens: 10, completion_tokens: 7 }
         });
     });
 
-    const http = require('../src/server').app.listen(0, '127.0.0.1');
+    const { app, runOneJob } = require('../src/server');
+    const http = app.listen(0, '127.0.0.1');
     await once(http, 'listening');
     t.after(() => new Promise(resolve => http.close(resolve)));
     const base = 'http://127.0.0.1:' + http.address().port;
@@ -129,7 +159,128 @@ test('authenticated simulation uses the selected provider, shares AI limits and 
     }
     assert.equal((await pg.query('SELECT count(*)::int AS count FROM ai_usage')).rows[0].count, 2);
 
+    await t.test('manual Direct route validates the participant and window and persists send idempotency', async () => {
+        const { rows: [client] } = await pg.query(
+            "INSERT INTO clients(instagram_scoped_id) VALUES('987654321') RETURNING id");
+        const { rows: [thread] } = await pg.query(
+            "INSERT INTO conversations(ig_conversation_id,client_id) VALUES('ig_thread_1',$1) RETURNING id", [client.id]);
+        await pg.query(
+            "INSERT INTO messages(ig_message_id,conversation_id,sender_id,direction,sent_at) " +
+            "VALUES('old-inbound',$1,'987654321','inbound',now()-interval '25 hours')", [thread.id]);
+        const path = '/api/instagram/messages';
+        const body = { conversationId: 'ig_thread_1', recipientId: '987654321', text: 'Ответ', requestId: randomUUID() };
+        assert.equal((await post(path, body, { Origin: appOrigin })).status, 401);
+        assert.equal((await post(path, { ...body, recipientId: '123456' }, headers)).status, 400);
+        assert.equal((await post(path, body, headers)).status, 403);
+        assert.equal(directCalls.length, 0);
+        await pg.query("UPDATE messages SET sent_at=now() WHERE ig_message_id='old-inbound'");
+        const first = await post(path, body, headers);
+        assert.equal(first.status, 201, await first.clone().text());
+        assert.deepEqual(await (await post(path, body, headers)).json(), { id: 'sent-by-meta-fixture', replayed: true });
+        assert.deepEqual(directCalls, [{ recipient: { id: body.recipientId }, messaging_type: 'RESPONSE', message: { text: body.text } }]);
+
+        const ambiguous = { ...body, text: 'Ответ с тайм-аутом', requestId: randomUUID() };
+        const failure = await post(path, ambiguous, headers);
+        assert.equal(failure.status, 504, await failure.clone().text());
+        assert.equal((await failure.json()).uncertain, true);
+        for (const retry of [ambiguous, { ...ambiguous, requestId: randomUUID() }]) {
+            const blocked = await post(path, retry, headers);
+            assert.equal(blocked.status, 409);
+            assert.equal((await blocked.json()).uncertain, true);
+        }
+        assert.equal(directCalls.length, 2);
+    });
+
+    await t.test('signed Instagram deliveries reach the worker and replay only once per event', async () => {
+        const ownId = values.INSTAGRAM_ACCOUNT_ID;
+        const peer = { sender: { id: '7123456' }, recipient: { id: ownId }, timestamp: Date.now() };
+        const changes = Object.entries({
+            messages: { ...peer, message: { mid: 'webhook-inbound', text: 'Здравствуйте' } },
+            message_edit: { ...peer, message_edit: { mid: 'webhook-inbound', text: 'Уточнение' } },
+            message_reactions: { ...peer, reaction: { mid: 'webhook-inbound', action: 'react' } },
+            messaging_handover: { ...peer, pass_thread_control: { new_owner_app_id: '123' } },
+            messaging_postbacks: { ...peer, postback: { payload: 'example' } },
+            messaging_referral: { ...peer, referral: { source: 'SHORTLINK' } },
+            messaging_seen: { ...peer, read: { mid: 'webhook-inbound' } },
+            standby: { ...peer, message: { mid: 'webhook-inbound' } },
+            comments: { comment_id: '455', parent_id: '123', media: { id: '700' }, text: 'Комментарий' },
+            live_comments: { id: '456', media: { id: '700' }, text: 'Комментарий эфира' },
+            mentions: { media_id: '700' },
+            story_insights: { media_id: '700', reach: 5 }
+        }).map(([field, value]) => ({ field, value }));
+        const body = JSON.stringify({ object: 'instagram', entry: [{ id: ownId, changes }] });
+        const signature = raw => 'sha256=' + createHmac('sha256', values.META_APP_SECRET).update(raw).digest('hex');
+        const delivery = (raw, sig = signature(raw)) => nativeFetch(base + '/webhooks/instagram', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sig }, body: raw
+        });
+        assert.equal((await delivery(body + ' ', signature(body))).status, 401);
+        assert.equal((await delivery(body)).status, 200);
+        assert.equal((await delivery(body)).status, 200);
+        assert.equal((await delivery('[' + body + ']')).status, 200);
+        for (let i = 0; i < 12; i++) await runOneJob();
+        const endpoint = base + '/api/instagram/webhook-events';
+        assert.equal((await nativeFetch(endpoint)).status, 401);
+        const status = await nativeFetch(endpoint, { headers });
+        assert.equal(status.status, 200);
+        const { data } = await status.json();
+        assert.equal(data.length, 12);
+        assert.ok(data.every(item => item.count === 1 && item.lastEvent), JSON.stringify(data));
+        assert.deepEqual((await pg.query(
+            "SELECT direction,text FROM messages WHERE ig_message_id='webhook-inbound'")).rows,
+        [{ direction: 'inbound', text: 'Уточнение' }]);
+        assert.equal((await pg.query("SELECT count(*)::int AS count FROM ig_comments WHERE media_id='700'")).rows[0].count, 2);
+        assert.equal((await pg.query("SELECT parent_comment_id FROM ig_comments WHERE ig_comment_id='455'")).rows[0].parent_comment_id, '123');
+        assert.equal((await pg.query("SELECT count(*)::int AS count FROM direct_ai_replies WHERE inbound_id='webhook-inbound'")).rows[0].count, 0);
+    });
+
+    await t.test('an ambiguous publish stays failed and is never sent again by the worker or the publish route', async () => {
+        const { rows: [draft] } = await pg.query(
+            "INSERT INTO content_items(status,created_by) VALUES('publishing','fixture') RETURNING id");
+        const { rows: [job] } = await pg.query(
+            "INSERT INTO job_queue(kind,payload) VALUES('publish_content',$1) RETURNING id",
+            [JSON.stringify({ contentId: draft.id, containerId: '70101' })]);
+        await runOneJob();
+        const { rows: [saved] } = await pg.query('SELECT state,payload FROM job_queue WHERE id=$1', [job.id]);
+        assert.equal(saved.state, 'failed');
+        assert.equal(saved.payload.publishingAttempted, true);
+        const { rows: [content] } = await pg.query('SELECT status,last_error FROM content_items WHERE id=$1', [draft.id]);
+        assert.equal(content.status, 'failed');
+        assert.match(content.last_error, /не подтвердила результат/);
+        await runOneJob();
+        assert.equal((await post('/api/content/' + draft.id + '/publish', {}, headers)).status, 409);
+        assert.equal(publishAttempts, 1);
+    });
+
+    await t.test('Direct approval uses Groq, previous turns, knowledge and automation without sending', async () => {
+        process.env.AI_DAILY_REQUEST_LIMIT = '5';
+        await pg.query("INSERT INTO app_settings(key,value) VALUES('direct_ai',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            [JSON.stringify({ enabled: false, newMode: 'approval' })]);
+        await pg.query("INSERT INTO knowledge_documents(title,body,tags,enabled) VALUES ('Интеграция календаря','Поддерживаем рабочие календари',ARRAY['календарём'],true)");
+        await pg.query("INSERT INTO automation_rules(name,trigger_type,action,enabled,created_by) VALUES ('Проверка входящего','message','notify',true,'fixture')");
+        await pg.query("INSERT INTO messages(ig_message_id,sender_id,direction,text,sent_at) VALUES ('previous-ig','778899','inbound','Работают три менеджера',now()-interval '5 minutes')");
+        const raw = JSON.stringify({ object: 'instagram', entry: [{
+            id: values.INSTAGRAM_ACCOUNT_ID, messaging: [{ sender: { id: '778899' },
+                recipient: { id: values.INSTAGRAM_ACCOUNT_ID }, timestamp: Date.now(),
+                message: { mid: 'approval-ig', text: 'Сделайте интеграцию с календарём' } }]
+        }] });
+        const signature = 'sha256=' + createHmac('sha256', values.META_APP_SECRET).update(raw).digest('hex');
+        const received = await nativeFetch(base + '/webhooks/instagram', { method: 'POST', body: raw,
+            headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': signature } });
+        assert.equal(received.status, 200);
+        await runOneJob();
+        await pg.query("UPDATE job_queue SET run_at=now() WHERE kind='direct_ai' AND state='queued'");
+        for (let i = 0; i < 5; i++) await runOneJob();
+        assert.deepEqual((await pg.query("SELECT state,provider,draft FROM direct_ai_replies WHERE inbound_id='approval-ig'")).rows,
+            [{ state: 'draft', provider: 'groq', draft: 'Уточните число менеджеров' }]);
+        assert.match(prompts.at(-1), /Работают три менеджера/);
+        assert.match(prompts.at(-1), /Поддерживаем рабочие календари/);
+        assert.equal((await pg.query("SELECT count(*)::int AS count FROM requests WHERE created_by='direct-ai'")).rows[0].count, 1);
+        assert.equal((await pg.query("SELECT count(*)::int AS count FROM automation_runs WHERE event_key='approval-ig' AND state='done'")).rows[0].count, 1);
+        assert.equal(directCalls.length, 2);
+    });
+
     await t.test('knowledge import preview requires a session and same origin and keeps the database unchanged', async () => {
+        const before = (await pg.query('SELECT count(*)::int AS count FROM knowledge_documents')).rows[0].count;
         const endpoint = base + '/api/knowledge/import-preview';
         const upload = (headers = {}) => {
             const data = new FormData();
@@ -146,7 +297,7 @@ test('authenticated simulation uses the selected provider, shares AI limits and 
         assert.deepEqual(await response.json(), {
             title: 'Тестовый документ', body: 'Заметка для базы знаний', truncated: false
         });
-        assert.equal((await pg.query('SELECT count(*)::int AS count FROM knowledge_documents')).rows[0].count, 0);
+        assert.equal((await pg.query('SELECT count(*)::int AS count FROM knowledge_documents')).rows[0].count, before);
     });
 
     await t.test('knowledge edits keep one version per change and audit create, update, delete', async () => {

@@ -13,7 +13,38 @@ function exportBusinessCsv(){if(!lastBusinessReport)return;const r=lastBusinessR
 function exportPostAnalytics(){const headers=['Instagram ID','Дата','Тип','Описание','Охват','Просмотры','Лайки','Комментарии','Репосты','Сохранения','Ссылка'];const rows=[headers,...posts.map(p=>[p.id,p.timestamp,p.media_product_type||p.media_type,p.caption,metric(p,'reach'),metric(p,'views'),metric(p,'likes'),metric(p,'comments'),metric(p,'shares'),metric(p,'saved'),p.permalink])];const cell=v=>{let s=String(v??'');if(/^[\s\u0000-\u001f]*[=+\-@]/.test(s))s="'"+s;return `"${s.replace(/"/g,'""')}"`};const csv=rows.map(row=>row.map(cell).join(';')).join('\r\n'),url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download='itcherkessk-instagram-post-analytics.csv';a.click();URL.revokeObjectURL(url)}
 function showNotice(message) { if (message instanceof Error) console.error('[Manager]', message); const el = $('notice'); if (!el) return; el.textContent = message instanceof Error ? message.message : String(message); el.classList.remove('hidden'); }
 function esc(text = '') { return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
-async function api(url, options = {}) { const r = await fetch(url, { ...options, headers: { Accept: 'application/json', ...options.headers } }); if (r.status === 401) { location.assign('/login'); throw Error('Требуется вход'); } const data = await r.json(); if (!r.ok) throw Error(data.error || 'Запрос не выполнен'); return data; }
+async function api(url, options = {}) {
+    const r = await fetch(url, { ...options, headers: { Accept: 'application/json', ...options.headers } });
+    let data;
+    try { data = await r.json(); } catch {
+        if (r.status === 401) location.assign('/login');
+        throw Error('Сервер вернул неожиданный ответ (HTTP ' + r.status + ').');
+    }
+    if (!r.ok) {
+        if (r.status === 401 && !data?.meta) location.assign('/login');
+        const meta = data?.meta;
+        const diagnostics = meta ? [meta.httpStatus == null ? '' : 'HTTP Meta ' + meta.httpStatus, meta.code == null ? '' : 'код ' + meta.code,
+            meta.subcode == null ? '' : 'подкод ' + meta.subcode, meta.description].filter(Boolean).join(' · ') : '';
+        const error = Error([data?.error || 'Запрос не выполнен', diagnostics,
+            data?.uncertain ? 'Проверьте переписку перед новой попыткой.' : ''].filter(Boolean).join(' — '));
+        error.status = r.status;
+        error.uncertain = Boolean(data?.uncertain);
+        error.apiResponse = true;
+        throw error;
+    }
+    return data;
+}
+
+async function directAttempt(thread, payload) {
+    const message = typeof payload === 'string' ? new TextEncoder().encode(payload) : await payload.arrayBuffer();
+    const kind = typeof payload === 'string' ? 'text' : payload.type;
+    const hash = await crypto.subtle.digest('SHA-256', message);
+    const signature = [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2,'0')).join('');
+    const cacheKey = ['direct-send',thread.id,kind,signature].join(':');
+    const requestId = sessionStorage.getItem(cacheKey) || crypto.randomUUID();
+    sessionStorage.setItem(cacheKey,requestId);
+    return { requestId, finish: () => sessionStorage.removeItem(cacheKey) };
+}
 function renderPost(p) { const img = p.media_type === 'VIDEO' ? p.thumbnail_url : p.media_url; const title = (p.caption || 'Без описания').slice(0, 110); const i = p.insights || {}; return `<article class="post-card"><a class="post-image" href="${esc(p.permalink || '#')}" target="_blank" rel="noopener">${img ? `<img src="${esc(img)}" loading="lazy" alt="">` : '<span class="image-placeholder">ITC</span>'}<span class="media-chip">${esc(p.media_product_type || p.media_type || 'MEDIA')}</span></a><div class="post-copy"><p class="post-caption">${esc(title)}</p><div class="post-date">${p.timestamp ? new Date(p.timestamp).toLocaleDateString('ru-RU') : '—'}</div><div class="post-metrics"><span>◉ ${fmt(metric(p,'reach'))}</span><span>♡ ${fmt(metric(p,'likes'))}</span><span>▤ ${fmt(metric(p,'comments'))}</span></div><div class="post-submetrics"><span>Просмотры ${fmt(metric(p,'views'))}</span><span>Сохранения ${fmt(metric(p,'saved'))}</span></div></div></article>`; }
 function updateViews() { $('postGrid').innerHTML = posts.slice(0, 6).map(renderPost).join('') || '<p class="muted">Instagram не вернул публикации.</p>'; $('allPosts').innerHTML = posts.map(renderPost).join(''); const items = posts.slice(0, 4); $('recentPosts').innerHTML = items.map(p => `<a class="recent-item" href="${esc(p.permalink||'#')}" target="_blank" rel="noopener"><span class="recent-thumb">${p.thumbnail_url||p.media_url ? `<img src="${esc(p.thumbnail_url||p.media_url)}" alt="">` : 'IC'}</span><span class="recent-detail"><b>${esc((p.caption||'Публикация без описания').slice(0,45))}</b><small>${esc(p.media_product_type||p.media_type||'')} · ${p.timestamp?new Date(p.timestamp).toLocaleDateString('ru-RU'):''}</small></span><span class="recent-reach">${fmt(metric(p,'reach'))}<small>охват</small></span></a>`).join('') || '<p class="muted">Нет публикаций.</p>'; const sums = key => posts.reduce((s,p)=>s+(Number(metric(p,key))||0),0); $('reach').textContent=fmt(sums('reach')); $('engagement').textContent=fmt(sums('likes')+sums('comments')); $('aReach').textContent=fmt(sums('reach')); $('aViews').textContent=fmt(sums('views')); $('aLikes').textContent=fmt(sums('likes')); $('aSaves').textContent=fmt(sums('saved')); $('analyticsRows').innerHTML=posts.map(p=>`<tr><td><a href="${esc(p.permalink||'#')}" target="_blank" rel="noopener">${esc((p.caption||'Без описания').slice(0,40))}</a></td><td>${esc(p.media_product_type||p.media_type||'—')}</td><td>${fmt(metric(p,'reach'))}</td><td>${fmt(metric(p,'views'))}</td><td>${fmt(metric(p,'likes'))}</td><td>${fmt(metric(p,'comments'))}</td><td>${fmt(metric(p,'shares'))}</td><td>${fmt(metric(p,'saved'))}</td></tr>`).join(''); drawCharts(); }
 function drawCharts() { const make = id => { const canvas=$(id); if(!canvas||!window.Chart) return null; return new Chart(canvas,{type:'bar',data:{labels:posts.slice(0,8).map(p=>p.timestamp?new Date(p.timestamp).toLocaleDateString('ru-RU',{day:'numeric',month:'short'}):''),datasets:[{label:'Охват',data:posts.slice(0,8).map(p=>metric(p,'reach')) ,backgroundColor:'#8b78ff',borderRadius:6},{label:'Просмотры',data:posts.slice(0,8).map(p=>metric(p,'views')),backgroundColor:'#45c8ad',borderRadius:6}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{color:'#9da2b7',usePointStyle:true}}},scales:{x:{ticks:{color:'#777d95'},grid:{display:false}},y:{ticks:{color:'#777d95'},grid:{color:'rgba(255,255,255,.06)'}}}}}); }; if(chartA)chartA.destroy();if(chartB)chartB.destroy();chartA=make('postChart');chartB=make('analyticsChart');$('chartEmpty').classList.toggle('hidden',posts.length>0);$('analyticsEmpty').classList.toggle('hidden',posts.length>0); }
@@ -1063,10 +1094,12 @@ async function renderSystem(root) {
     panel.className = 'panel';
     panel.innerHTML = '<div class="panel-heading"><h2>Подключения и очередь</h2>' +
         '<button type="button" class="button" data-refresh>Обновить сводку</button></div>' +
-        '<p data-summary role="status">Загрузка…</p><div data-services></div><h3>Последние ошибки очереди</h3><div data-errors></div>';
+        '<p data-summary role="status">Загрузка…</p><div data-services></div><h3>События Instagram Webhooks</h3>' +
+        '<div data-webhooks></div><h3>Последние ошибки очереди</h3><div data-errors></div>';
     root.querySelector('.placeholder-panel').replaceWith(panel);
     const summary = panel.querySelector('[data-summary]');
     const services = panel.querySelector('[data-services]');
+    const webhooks = panel.querySelector('[data-webhooks]');
     const errors = panel.querySelector('[data-errors]');
     const refreshButton = panel.querySelector('[data-refresh]');
     const labels = { instagram_webhook:'Webhook Instagram', publish_content:'Публикация', direct_ai:'Direct и ИИ',
@@ -1092,7 +1125,10 @@ async function renderSystem(root) {
                 status.textContent = 'Проверяем…';
                 try {
                     const result = await api('/api/system/check/' + encodeURIComponent(target), { method:'POST' });
-                    const message = (result.tokenRejected ? 'Токен отклонён. ' : '') + result.message + ' ' + date(result.checkedAt);
+                    const meta = result.meta;
+                    const message = [result.message, meta?.httpStatus && 'HTTP Meta ' + meta.httpStatus,
+                        meta?.code != null && 'код ' + meta.code, meta?.subcode != null && 'подкод ' + meta.subcode,
+                        meta?.description, date(result.checkedAt)].filter(Boolean).join(' · ');
                     probes.set(target,message);
                     status.textContent = message;
                 } catch (error) { status.textContent = error.message; }
@@ -1113,6 +1149,10 @@ async function renderSystem(root) {
             services.replaceChildren();
             service('PostgreSQL', state.database === 'ok' ? 'Отвечает' : 'Ошибка чтения сводки', 'postgres');
             service('Instagram Graph API', configured(state.instagramConfigured) + '. Последний снимок профиля: ' + date(state.lastProfileSync), 'instagram');
+            const direct = state.instagramDirect;
+            const directMode = direct.mode === 'facebook-page' ? 'Facebook Login' : 'Unified Login';
+            service('Отправка Direct · ' + directMode, direct.configured ? 'Параметры заданы, отправка требует проверки в Meta.'
+                : direct.missing.length ? 'Добавьте ' + direct.missing.join(', ') : 'Проверьте ID отправителя в настройках Instagram.');
             service('Вебхуки', (state.webhookConfigured ? 'Параметры заданы' : 'Нет настроек') +
                 ' · Последний пакет: ' + date(state.webhookLastEvent) + ' · Последняя обработка: ' +
                 date(state.webhookLastProcessed) + ' · Ошибок: ' + fmt(state.webhookFailed));
@@ -1126,6 +1166,15 @@ async function renderSystem(root) {
                 row.textContent = date(error.updated_at) + ' · ' + (labels[error.kind] || 'Фоновая задача') + ' · №' + error.id;
                 errors.append(row);
             }
+            webhooks.textContent = 'Загрузка событий…';
+            try {
+                const result = await api('/api/instagram/webhook-events');
+                webhooks.replaceChildren(...result.data.map(event => {
+                    const row = document.createElement('p');
+                    row.textContent = event.kind + ' · ' + fmt(event.count) + ' · ' + date(event.lastEvent);
+                    return row;
+                }));
+            } catch (error) { webhooks.textContent = error.message; }
         } catch (error) { summary.textContent = error.message; }
         finally { refreshButton.disabled = false; }
     }
@@ -1564,14 +1613,59 @@ async function renderTelegram(root) {
 
 function renderDirectMessage(x){
  const attachments=x.attachments?.data||[],media=attachments.map(a=>{const url=a.image_data?.url||a.video_data?.url||a.file_url||a.url;let safe='';try{const u=new URL(url);if(u.protocol==='https:'&&(/(^|\.)fbcdn\.net$/.test(u.hostname)||/(^|\.)cdninstagram\.com$/.test(u.hostname)))safe=u.href}catch{}if(!safe)return '<small>Вложение получено; просмотр недоступен для этого типа.</small>';if(a.video_data?.url)return `<video controls preload="metadata" src="${esc(safe)}"></video>`;if(a.image_data?.url)return `<a target="_blank" rel="noopener" href="${esc(safe)}"><img loading="lazy" src="${esc(safe)}" alt="Вложение"></a>`;return `<a target="_blank" rel="noopener" href="${esc(safe)}">Открыть вложение</a>`}).join('');
- return `<article class="message ${String(x.from?.id)===String(profile?.id)?'outbound':''}"><p>${esc(x.message||'')}</p>${media}<small>${x.created_time?new Date(x.created_time).toLocaleString('ru-RU'):''}</small></article>`;
+ return `<article class="message ${x.direction==='outbound'?'outbound':''}"><p>${esc(x.message||'')}</p>${media}<small>${x.created_time?new Date(x.created_time).toLocaleString('ru-RU'):''}</small></article>`;
 }
 async function renderDirect(root){
  root.querySelector('.placeholder-panel').outerHTML='<div class="messenger"><aside id="threads" class="panel thread-list"><div class="inline-form"><input id="threadSearch" type="search" placeholder="Поиск диалогов"><select id="threadStatus"><option value="">Все статусы</option><option value="open">Открыт</option><option value="pending">Ожидает</option><option value="closed">Закрыт</option><option value="archived">Архив</option></select><button id="refreshThreads" class="button">↻</button></div><div id="threadRows">Загрузка диалогов…</div></aside><section class="panel chat-panel"><div id="chatTitle" class="panel-heading">Выберите диалог</div><div id="threadControls" class="inline-form hidden"><label>Внутренний статус<select id="threadState"><option value="open">Открыт</option><option value="pending">Ожидает</option><option value="closed">Закрыт</option><option value="archived">Архив</option></select></label><label>Ответственный<select id="threadAssignee"></select></label><label>Режим ИИ<select id="threadAiMode"><option value="off">Выключен</option><option value="assistant">Помощник менеджера</option><option value="approval">Подтверждение</option><option value="auto">Автоматический</option></select></label><button id="takeDirect" class="button">Взять диалог в работу</button><button id="threadPin" class="button">Закрепить внутри CRM</button></div><p class="muted" id="directAiSummary" role="status"></p><button class="button hidden" id="directAiDraft">Вставить черновик ИИ</button><p id="replyWindow" class="muted"></p><div id="chatMessages" class="chat-messages"></div><div id="quickReplyTools" class="inline-form hidden"><label>Быстрый ответ<select id="quickReply"><option value="">Выбрать шаблон</option></select></label><button id="saveQuickReply" type="button" class="button">Сохранить текущий текст</button><button id="deleteQuickReply" type="button" class="button danger">Удалить шаблон</button></div><form id="sendMessage" class="chat-compose hidden"><input name="recipientId" type="hidden"><textarea name="text" maxlength="1000" placeholder="Ответ клиенту в Instagram…" required></textarea><button class="button primary">Отправить</button></form><form id="sendAttachment" class="chat-compose hidden"><input name="recipientId" type="hidden"><input name="file" type="file" accept="image/jpeg,image/png,video/mp4" required><button class="button">Отправить фото или видео</button></form><form id="internalNoteForm" class="chat-compose hidden"><textarea name="body" maxlength="10000" placeholder="Внутренняя заметка — видна только сотрудникам" required></textarea><button class="button">Добавить заметку</button></form><div id="internalNotes"></div></section></div>';
- const [ig,staff]=await Promise.all([api('/api/instagram/conversations'),api('/api/crm/managers')]);const local=await api('/api/crm/conversations'),quickReplyResponse=await api('/api/crm/message-templates');let threadData=local.data||[],quickReplies=quickReplyResponse.data||[],selected=null,messageMatchIds=new Set();const drawQuickReplies=()=>{$('quickReply').innerHTML='<option value="">Выбрать шаблон</option>'+quickReplies.map(x=>`<option value="${x.id}">${esc(x.title)}</option>`).join('')};drawQuickReplies();$('quickReply').onchange=()=>{const item=quickReplies.find(x=>String(x.id)===$('quickReply').value);if(item)$('sendMessage').elements.namedItem('text').value=item.body};$('saveQuickReply').onclick=async()=>{const body=$('sendMessage').elements.namedItem('text').value.trim();if(!body)return showNotice('Введите текст быстрого ответа.');const title=prompt('Название быстрого ответа');if(!title?.trim())return;const r=await fetch('/api/crm/message-templates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,body})}),d=await r.json();if(!r.ok)return showNotice(d.error||'Не удалось сохранить шаблон');quickReplies.push(d);drawQuickReplies();$('quickReply').value=String(d.id);showNotice('Быстрый ответ сохранён.')};$('deleteQuickReply').onclick=async()=>{const id=$('quickReply').value;if(!id)return showNotice('Выберите сохранённый быстрый ответ.');if(!confirm('Удалить выбранный шаблон?'))return;const r=await fetch('/api/crm/message-templates/'+id,{method:'DELETE'});if(!r.ok)return showNotice((await r.json()).error||'Не удалось удалить шаблон');quickReplies=quickReplies.filter(x=>String(x.id)!==id);drawQuickReplies();showNotice('Шаблон удалён.')};
- $('threadAssignee').innerHTML='<option value="">Не назначен</option>'+staff.data.map(x=>`<option value="${x.id}">${esc(x.display_name)} · ${esc(x.role)}</option>`).join('');
- const drawThreads=()=>{const q=$('threadSearch').value.toLocaleLowerCase(),status=$('threadStatus').value;const visible=(ig.data||[]).filter(c=>{const person=c.participants?.data?.find(x=>String(x.id)!==String(profile?.id||''));const crm=threadData.find(x=>x.ig_conversation_id===c.id);return(!status||crm?.status===status)&&(!q||`${person?.username||person?.name||''} ${crm?.last_message_preview||''}`.toLocaleLowerCase().includes(q)||messageMatchIds.has(String(c.id)))});$('threadRows').innerHTML=visible.map(c=>{const person=c.participants?.data?.find(x=>String(x.id)!==String(profile?.id||'')),crm=threadData.find(x=>x.ig_conversation_id===c.id);return `<button class="thread" data-conversation="${esc(c.id)}" data-recipient="${esc(person?.id||'')}" data-name="${esc(person?.username||person?.name||'Клиент')}"><b>${esc(person?.username||person?.name||'Клиент')}</b><small>${crm?.status?esc(crm.status):'Открыт'}${crm?.assignee?' · '+esc(crm.assignee):''}${c.updated_time?' · '+new Date(c.updated_time).toLocaleString('ru-RU'):''}</small><span>${Number(c.unread_count||0)?`Непрочитано в Instagram: ${fmt(c.unread_count)}`:''}</span></button>`}).join('')||'<p class="muted">Диалогов нет. Поиск использует загруженные диалоги Meta.</p>'};drawThreads();let threadSearchTimer;$('threadSearch').oninput=()=>{clearTimeout(threadSearchTimer);threadSearchTimer=setTimeout(async()=>{const q=$('threadSearch').value.trim();messageMatchIds=new Set();if(q.length>=2){try{const matches=await api('/api/crm/messages/search?q='+encodeURIComponent(q));messageMatchIds=new Set(matches.data.map(x=>String(x.ig_conversation_id)))}catch(error){showNotice(error)}}drawThreads()},250)};$('threadStatus').onchange=drawThreads;$('refreshThreads').onclick=()=>renderFeature('direct').catch(e=>showNotice(e));
  const messenger = root.querySelector('.messenger');
+ const [ig, staff, local, templates] = await Promise.all([
+     api('/api/instagram/conversations'), api('/api/crm/managers'),
+     api('/api/crm/conversations'), api('/api/crm/message-templates')
+ ]);
+ if (!messenger.isConnected) return;
+ let threadData = local.data || [], quickReplies = templates.data || [], selected = null, messageMatchIds = new Set();
+ const threadSearch = messenger.querySelector('#threadSearch');
+ const quickReply = messenger.querySelector('#quickReply');
+ const quickReplyComposer = messenger.querySelector('#sendMessage').elements.namedItem('text');
+ const drawQuickReplies = () => {
+     quickReply.replaceChildren(new Option('Выбрать шаблон', ''), ...quickReplies.map(item => new Option(item.title, item.id)));
+ };
+ drawQuickReplies();
+ quickReply.onchange = () => {
+     const item = quickReplies.find(item => String(item.id) === quickReply.value);
+     if (item) quickReplyComposer.value = item.body;
+ };
+ messenger.querySelector('#saveQuickReply').onclick = async () => {
+     const body = quickReplyComposer.value.trim();
+     if (!body) return showNotice('Введите текст быстрого ответа.');
+     const title = prompt('Название быстрого ответа')?.trim();
+     if (!title) return;
+     try {
+         const saved = await api('/api/crm/message-templates', {
+             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title, body })
+         });
+         if (!messenger.isConnected) return;
+         quickReplies.push(saved);
+         drawQuickReplies();
+         quickReply.value = String(saved.id);
+         showNotice('Быстрый ответ сохранён.');
+     } catch (error) { if (messenger.isConnected) showNotice(error); }
+ };
+ messenger.querySelector('#deleteQuickReply').onclick = async () => {
+     const id = quickReply.value;
+     if (!id) return showNotice('Выберите сохранённый быстрый ответ.');
+     if (!confirm('Удалить выбранный шаблон?')) return;
+     try {
+         await api('/api/crm/message-templates/' + encodeURIComponent(id), { method: 'DELETE' });
+         if (!messenger.isConnected) return;
+         quickReplies = quickReplies.filter(item => String(item.id) !== id);
+         drawQuickReplies();
+         showNotice('Шаблон удалён.');
+     } catch (error) { if (messenger.isConnected) showNotice(error); }
+ };
+ $('threadAssignee').innerHTML='<option value="">Не назначен</option>'+staff.data.map(x=>`<option value="${x.id}">${esc(x.display_name)} · ${esc(x.role)}</option>`).join('');
+ const drawThreads=()=>{const q=$('threadSearch').value.toLocaleLowerCase(),status=$('threadStatus').value;const visible=(ig.data||[]).filter(c=>{const person=c.participants?.data?.find(x=>String(x.id)===c.recipient_id);const crm=threadData.find(x=>x.ig_conversation_id===c.id);return(!status||crm?.status===status)&&(!q||`${person?.username||person?.name||''} ${crm?.last_message_preview||''}`.toLocaleLowerCase().includes(q)||messageMatchIds.has(String(c.id)))});$('threadRows').innerHTML=visible.map(c=>{const person=c.participants?.data?.find(x=>String(x.id)===c.recipient_id),crm=threadData.find(x=>x.ig_conversation_id===c.id);return `<button class="thread" data-conversation="${esc(c.id)}" data-recipient="${esc(person?.id||'')}" data-name="${esc(person?.username||person?.name||'Клиент')}"><b>${esc(person?.username||person?.name||'Клиент')}</b><small>${crm?.status?esc(crm.status):'Открыт'}${crm?.assignee?' · '+esc(crm.assignee):''}${c.updated_time?' · '+new Date(c.updated_time).toLocaleString('ru-RU'):''}</small><span>${Number(c.unread_count||0)?`Непрочитано в Instagram: ${fmt(c.unread_count)}`:''}</span></button>`}).join('')||'<p class="muted">Диалогов нет. Поиск использует загруженные диалоги Meta.</p>'};drawThreads();let threadSearchTimer;$('threadSearch').oninput=()=>{clearTimeout(threadSearchTimer);threadSearchTimer=setTimeout(async()=>{if(!messenger.isConnected)return;const q=threadSearch.value.trim();messageMatchIds=new Set();if(q.length>=2){try{const matches=await api('/api/crm/messages/search?q='+encodeURIComponent(q));if(!messenger.isConnected||q!==threadSearch.value.trim())return;messageMatchIds=new Set(matches.data.map(x=>String(x.ig_conversation_id)))}catch(error){if(messenger.isConnected)showNotice(error)}}if(messenger.isConnected)drawThreads()},250)};$('threadStatus').onchange=drawThreads;$('refreshThreads').onclick=()=>renderFeature('direct').catch(e=>showNotice(e));
+
  const aiSummary = messenger.querySelector('#directAiSummary');
  const useDraft = messenger.querySelector('#directAiDraft');
  let draft;
@@ -1630,12 +1724,56 @@ async function renderDirect(root){
      } catch (error) { showNotice(error); }
  };
 
- $('threadRows').onclick=async e=>{const b=e.target.closest('[data-conversation]');if(!b)return;selected={id:b.dataset.conversation,recipient:b.dataset.recipient,name:b.dataset.name,crm:threadData.find(x=>x.ig_conversation_id===b.dataset.conversation)};$('chatTitle').textContent=selected.name;$('quickReplyTools').classList.remove('hidden');$('sendMessage').classList.remove('hidden');$('internalNoteForm').classList.remove('hidden');$('internalNoteForm').dataset.conversation=selected.id;$('sendMessage').recipientId.value=selected.recipient;$('sendAttachment').elements.recipientId.value=selected.recipient;$('sendAttachment').classList.remove('hidden');$('threadControls').classList.remove('hidden');$('threadState').value=selected.crm?.status||'open';$('threadAssignee').value=selected.crm?.assigned_to||'';$('threadAiMode').value=selected.crm?.ai_mode||'off';$('threadPin').textContent=selected.crm?.pinned?'Открепить в CRM':'Закрепить внутри CRM';$('replyWindow').textContent='Стандартное окно ответа Meta — 24 часа от последнего входящего сообщения. Для части рекламных диалогов правила могут отличаться. Human Agent не используется.';
-  void loadDirectAi();
-  try{const m=await api(`/api/instagram/conversations/${encodeURIComponent(selected.id)}/messages`);const items=m.data||[];$('chatMessages').innerHTML=items.map(x=>{const attachments=x.attachments?.data||[];const media=attachments.map(a=>{const url=a.image_data?.url||a.video_data?.url||a.file_url||a.url;let safe='';try{const u=new URL(url);if(u.protocol==='https:'&&(/(^|\.)fbcdn\.net$/.test(u.hostname)||/(^|\.)cdninstagram\.com$/.test(u.hostname)))safe=u.href}catch{}if(!safe)return '<small>Вложение получено; просмотр недоступен для этого типа.</small>';if(a.video_data?.url)return `<video controls preload="metadata" src="${esc(safe)}"></video>`;if(a.image_data?.url)return `<a target="_blank" rel="noopener" href="${esc(safe)}"><img loading="lazy" src="${esc(safe)}" alt="Вложение"></a>`;return `<a target="_blank" rel="noopener" href="${esc(safe)}">Открыть вложение</a>`}).join('');return `<article class="message ${String(x.from?.id)===String(profile?.id)?'outbound':''}"><p>${esc(x.message||'')}</p>${media}<small>${x.created_time?new Date(x.created_time).toLocaleString('ru-RU'):''}</small></article>`}).join('')||'<p class="muted">Нет доступных сообщений.</p>';const inbound=items.find(x=>String(x.from?.id)!==String(profile?.id));if(inbound?.created_time){const left=24*60*60*1000-(Date.now()-new Date(inbound.created_time).getTime());$('replyWindow').textContent=left>0?`Последнее входящее: ${new Date(inbound.created_time).toLocaleString('ru-RU')} · стандартное окно ответа около ${Math.floor(left/3600000)} ч ${Math.floor(left%3600000/60000)} мин.`:'Стандартное 24-часовое окно после последнего входящего прошло. Допустимость ответа определяет Meta; Human Agent не используется.'}
-  }catch(err){showNotice(err)}
-  if(selected.crm?.client_id){try{const n=await api(`/api/clients/${selected.crm.client_id}/notes`);$('internalNotes').innerHTML=n.data.map(x=>`<div class="client-row"><b>${esc(x.author)}</b><span>${esc(x.body)}</span><small>${new Date(x.created_at).toLocaleString('ru-RU')}</small></div>`).join('')}catch{}};
+ const drafts = new Map();
+ $('threadRows').onclick = async event => {
+     const button = event.target.closest('[data-conversation]');
+     if (!button || !messenger.isConnected) return;
+     const text = messenger.querySelector('#sendMessage').elements.namedItem('text');
+     if (selected) drafts.set(selected.id,text.value);
+     const thread = { id:button.dataset.conversation, recipient:button.dataset.recipient,
+         name:button.dataset.name, crm:threadData.find(row => row.ig_conversation_id === button.dataset.conversation) };
+     selected = thread;
+     text.value = drafts.get(thread.id) || '';
+     messenger.querySelector('#sendAttachment').elements.file.value = '';
+     $('chatTitle').textContent = thread.name;
+     for (const id of ['quickReplyTools','internalNoteForm','threadControls']) $(id).classList.remove('hidden');
+     $('sendMessage').classList.toggle('hidden',!thread.recipient);
+     $('sendAttachment').classList.toggle('hidden',!thread.recipient);
+     $('threadState').value = thread.crm?.status || 'open';
+     $('threadAssignee').value = thread.crm?.assigned_to || '';
+     $('threadPin').textContent = thread.crm?.pinned ? 'Открепить в CRM' : 'Закрепить внутри CRM';
+     $('replyWindow').textContent = thread.recipient ? 'Проверяем окно ответа…' : 'Meta не подтвердила одного участника для отправки.';
+     $('internalNotes').textContent = '';
+     $('chatMessages').textContent = 'Загрузка переписки…';
+     void loadDirectAi();
+     try {
+         if (thread.recipient) {
+             const result = await api('/api/instagram/conversations/' + encodeURIComponent(thread.id) + '/messages');
+             if (!messenger.isConnected || selected !== thread) return;
+             const items = result.data || [];
+             $('chatMessages').innerHTML = items.map(renderDirectMessage).join('') || '<p class="muted">История пуста.</p>';
+             const last = items.filter(item => item.direction === 'inbound')
+                 .map(item => new Date(item.created_time).getTime()).filter(Number.isFinite).sort((a,b)=>b-a)[0];
+             $('replyWindow').textContent = last && Date.now()-last < 86400000 && last <= Date.now()
+                 ? 'Стандартное окно ответа открыто до ' + new Date(last+86400000).toLocaleString('ru-RU')
+                 : 'Нет подтверждённого входящего сообщения за последние 24 часа.';
+         } else {
+             $('chatMessages').textContent = 'Участник не подтверждён.';
+         }
+         if (!thread.crm?.client_id) return;
+         const notes = await api('/api/clients/' + thread.crm.client_id + '/notes');
+         if (!messenger.isConnected || selected !== thread) return;
+         for (const note of notes.data) {
+             const row = document.createElement('p');
+             row.textContent = note.author + ' · ' + note.body;
+             $('internalNotes').append(row);
+         }
+     } catch (error) {
+         if (!messenger.isConnected || selected !== thread) return;
+         $('replyWindow').textContent = error.message;
+     }
  };
+
  const saveThread = async body => {
      const thread = selected;
      if (!thread) return;
@@ -1675,14 +1813,18 @@ async function renderDirect(root){
      if (!thread?.recipient || !text || !confirm('Отправить это сообщение в Instagram Direct?')) return;
      const submit = textForm.querySelector('button');
      submit.disabled = true;
+     let attempt;
      try {
+         attempt = await directAttempt(thread,text);
          await api('/api/instagram/messages', {
              method: 'POST', headers: { 'Content-Type': 'application/json' },
-             body: JSON.stringify({ recipientId: thread.recipient, text })
+             body: JSON.stringify({ conversationId:thread.id, recipientId:thread.recipient,requestId:attempt.requestId,text })
          });
+         attempt.finish();
          if (selected === thread) textForm.elements.namedItem('text').value = '';
          await finishManualSend(thread);
      } catch (error) {
+         if (error.apiResponse && !error.uncertain) attempt?.finish();
          showNotice(error);
      } finally { submit.disabled = false; }
  };
@@ -1696,19 +1838,43 @@ async function renderDirect(root){
      if (!confirm('Отправить файл «' + file.name + '» в Instagram Direct?')) return;
      const body = new FormData();
      body.append('recipientId', thread.recipient);
+     body.append('conversationId', thread.id);
      body.append('file', file);
      const submit = attachmentForm.querySelector('button');
      submit.disabled = true;
+     let attempt;
      try {
+         attempt = await directAttempt(thread,file);
+         body.append('requestId',attempt.requestId);
          await api('/api/instagram/messages/attachment', { method: 'POST', body });
+         attempt.finish();
          if (selected === thread) attachmentForm.elements.file.value = '';
          await finishManualSend(thread);
      } catch (error) {
+         if (error.apiResponse && !error.uncertain) attempt?.finish();
          showNotice(error);
      } finally { submit.disabled = false; }
  };
 
- $('internalNoteForm').onsubmit=async e=>{e.preventDefault();if(!selected)return;const body=new FormData(e.currentTarget).get('body');const r=await fetch(`/api/crm/conversations/${encodeURIComponent(selected.id)}/notes`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body})}),d=await r.json();if(!r.ok){showNotice(d.error||'Заметка не сохранена');return}e.currentTarget.reset();const n=await api(`/api/clients/${selected.crm.client_id}/notes`);$('internalNotes').innerHTML=n.data.map(x=>`<div class="client-row"><b>${esc(x.author)}</b><span>${esc(x.body)}</span><small>${new Date(x.created_at).toLocaleString('ru-RU')}</small></div>`).join('')};
+ const noteForm = messenger.querySelector('#internalNoteForm');
+ noteForm.onsubmit = async event => {
+     event.preventDefault();
+     const thread = selected;
+     if (!thread?.crm?.client_id) return;
+     const body = new FormData(noteForm).get('body');
+     try {
+         await api('/api/crm/conversations/' + encodeURIComponent(thread.id) + '/notes', {
+             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body })
+         });
+         if (selected !== thread || !messenger.isConnected) return;
+         noteForm.reset();
+         const notes = await api('/api/clients/' + encodeURIComponent(thread.crm.client_id) + '/notes');
+         if (selected !== thread || !messenger.isConnected) return;
+         messenger.querySelector('#internalNotes').innerHTML = notes.data.map(note =>
+             `<div class="client-row"><b>${esc(note.author)}</b><span>${esc(note.body)}</span><small>${new Date(note.created_at).toLocaleString('ru-RU')}</small></div>`
+         ).join('');
+     } catch (error) { if (messenger.isConnected) showNotice(error); }
+ };
 }
 
 async function renderClients(root){
