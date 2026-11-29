@@ -1713,7 +1713,7 @@ async function main() {
         enabled: () => process.env.AI_AUTO_REPLY_ENABLED === 'true',
         onUpdate: () => io.to('admins').emit('instagram:event', { receivedAt: new Date().toISOString() }) });
     const runDirectPoll = () => pollDirect().catch(() => console.error('Instagram Direct polling failed'));
-    const directTimer = setInterval(runDirectPoll, 5000); directTimer.unref();
+    const directTimer = setInterval(runDirectPoll, 30000); directTimer.unref();
     void runDirectPoll();
     const telegramTimer=setInterval(()=>syncTelegramCrm().catch(()=>console.error('Telegram CRM sync failed')),10000);telegramTimer.unref();
     const retentionTimer=setInterval(()=>pruneRetainedData().catch(()=>console.error('Data retention cleanup failed')),6*60*60*1000);retentionTimer.unref();
