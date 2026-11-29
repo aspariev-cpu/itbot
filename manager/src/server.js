@@ -1734,7 +1734,17 @@ async function main() {
     void runDirectPoll();
     const telegramTimer=setInterval(()=>syncTelegramCrm().catch(()=>console.error('Telegram CRM sync failed')),10000);telegramTimer.unref();
     const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact,enabled:()=>process.env.AI_AUTO_REPLY_ENABLED==='true'});
-    const telegramAiTimer=setInterval(()=>runTelegramAuto().catch(()=>console.error('Telegram AI processing failed')),3000);telegramAiTimer.unref();
+    const telegramAiTimer = setInterval(() => {
+    runTelegramAuto().catch(error => {
+        console.error('Telegram AI processing failed:', {
+            name: error.name,
+            code: error.code,
+            message: error.message
+        });
+    });
+}, 10000);
+
+telegramAiTimer.unref();
     const retentionTimer=setInterval(()=>pruneRetainedData().catch(()=>console.error('Data retention cleanup failed')),6*60*60*1000);retentionTimer.unref();
     await pruneRetainedData().catch(()=>console.error('Data retention cleanup failed'));
 }
