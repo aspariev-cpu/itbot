@@ -22,7 +22,8 @@ if (webAppUrl.protocol !== 'https:') throw new Error('WEBAPP_URL должен н
 
 const brand = 'IT Черкесск';
 const pool = new Pool({
-    connectionString: DATABASE_URL,
+    connectionString: crmBridge.botDatabaseUrl(DATABASE_URL),
+    application_name: 'itcherkessk-telegram',
     connectionTimeoutMillis: 5000,
     ...(process.env.DB_SSL === 'true' ? { ssl: { rejectUnauthorized: true } } : {})
 });
@@ -107,7 +108,8 @@ async function withClientLock(userId, action) {
     } finally {
         if (locked) {
             try {
-                await db.query('SELECT pg_advisory_unlock($1::bigint)', [userId]);
+                const { rows: [row] } = await db.query('SELECT pg_advisory_unlock($1::bigint) AS unlocked', [userId]);
+                if (row?.unlocked !== true) throw new Error('Блокировка клиента отсутствует на текущем подключении.');
             } catch (error) {
                 releaseError = error;
                 logError('PostgreSQL unlock', error);

@@ -2,6 +2,18 @@ const fs = require('node:fs');
 const path = require('node:path');
 const schema = fs.readFileSync(path.join(__dirname, 'telegram-crm-schema.sql'), 'utf8');
 
+function botDatabaseUrl(connectionString) {
+    let url;
+    try { url = new URL(connectionString); }
+    catch { return connectionString; }
+    if (!['postgres:', 'postgresql:'].includes(url.protocol) || !url.hostname.endsWith('.neon.tech')) return connectionString;
+    const directHostname = url.hostname.replace(/^([^.]+)-pooler\./, '$1.');
+    if (directHostname === url.hostname) return connectionString;
+    // Bot operations hold a session advisory lock across separate transactions and Telegram calls.
+    url.hostname = directHostname;
+    return url.toString();
+}
+
 function describeMessage(message) {
     const types = ['photo','video','document','voice','audio','video_note'];
     const messageType = types.find(type => message[type]) || 'text';
@@ -102,4 +114,4 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
         finally { busy = false; }
     };
 }
-module.exports = { schema, describeMessage, recordMessage, createOutboxWorker, wakeService };
+module.exports = { schema, botDatabaseUrl, describeMessage, recordMessage, createOutboxWorker, wakeService };

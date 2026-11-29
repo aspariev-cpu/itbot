@@ -10,6 +10,17 @@ const { redact } = require('../src/direct-ai');
 
 const original = fs.readFileSync(path.resolve(__dirname,'../../schema.sql'),'utf8');
 const KEY = '12345678-1234-4234-9234-123456789012';
+
+test('Telegram bot uses a direct Neon session for client locks without changing credentials or TLS options', () => {
+    const pooled = 'postgresql://fixture:pa%40ss@ep-test-pooler.eu-central-1.aws.neon.tech/itbot?sslmode=verify-full&channel_binding=require';
+    const original = new URL(pooled);
+    const direct = new URL(bot.botDatabaseUrl(pooled));
+    assert.equal(direct.hostname, 'ep-test.eu-central-1.aws.neon.tech');
+    for (const key of ['protocol', 'username', 'password', 'pathname', 'search']) assert.equal(direct[key], original[key]);
+    assert.equal(bot.botDatabaseUrl(direct.href), direct.href);
+    const other = 'postgresql://fixture:pass@ep-test-pooler.example.test/itbot';
+    assert.equal(bot.botDatabaseUrl(other), other);
+});
 function adapter(pg) {
     return { async query(sql,args) {
         if (!args?.length && /;\s*\S/.test(sql.trim())) {const r=(await pg.exec(sql)).at(-1);return {...r,rowCount:r.affectedRows||r.rows.length};}
@@ -132,4 +143,41 @@ test('Telegram automatically enrolls new threads and leaves older and manually h
     await message(fresh, 108, 'client', 'inbound');
     await run();
     assert.equal(generated, 2);
+});
+
+test('Telegram outbox sends the current AI reply and cancels a reply superseded by a newer message', async t => {
+    const { db } = await setup(t);
+    const auto = require('../src/telegram-auto');
+    const thread = await ticket(db);
+    await auto.setMode(db, thread.id, true);
+    const incoming = async id => {
+        await bot.recordMessage(db, thread.id, { message_id: id, date: Math.floor(Date.now()/1000), text: 'Нужна CRM' },
+            { origin: 'client', direction: 'inbound', privateId: id });
+        const { rows: [message] } = await db.query(
+            'SELECT id FROM telegram_crm_messages WHERE ticket_id=$1 AND private_message_id=$2', [thread.id, id]);
+        return message.id;
+    };
+    const first = await incoming(101);
+    const outdated = await crm.queueReply(db, thread.id, 'Устаревший ответ', 'telegram-ai:' + first, 'telegram-ai');
+    const latest = await incoming(102);
+    const current = await crm.queueReply(db, thread.id, 'Актуальный ответ', 'telegram-ai:' + latest, 'telegram-ai');
+    const sends = [];
+    const worker = bot.createOutboxWorker({
+        pool: db, groupId: '-1001', withClientLock: async (_id, action) => action(db),
+        logError: (_where, error) => { throw error; },
+        bot: { telegram: {
+            sendMessage: async (id, text) => {
+                sends.push({ id, text });
+                return { message_id: 201, date: Math.floor(Date.now()/1000), text };
+            },
+            copyMessage: async () => ({ message_id: 301 })
+        } }
+    });
+    await worker();
+    await worker();
+    assert.deepEqual(sends, [{ id: String(thread.telegram_id), text: 'Актуальный ответ' }]);
+    const { rows } = await db.query('SELECT id,state,private_message_id FROM telegram_crm_outbox ORDER BY id');
+    assert.deepEqual(rows.map(row => [String(row.id), row.state, row.private_message_id !== null]), [
+        [String(outdated.id), 'cancelled', false], [String(current.id), 'sent', true]
+    ]);
 });
