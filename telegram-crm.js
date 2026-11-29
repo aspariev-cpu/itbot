@@ -19,6 +19,10 @@ function describeMessage(message) {
 }
 
 async function recordMessage(db, ticketId, message, { origin, direction, privateId, groupId = null }) {
+    if(origin==='group'&&direction==='outbound'){
+        await db.query("UPDATE telegram_crm_ai_modes SET enabled=false,revision=revision+1,reason='Разработчик взял диалог',updated_at=now() WHERE ticket_id=$1 AND enabled",[ticketId]);
+        await db.query("UPDATE telegram_crm_outbox SET state='cancelled',last_error='Разработчик взял диалог',updated_at=now() WHERE ticket_id=$1 AND actor='telegram-ai' AND state='queued'",[ticketId]);
+    }
     const content = describeMessage(message);
     const sentAt = Number.isFinite(Number(message.date)) && Number(message.date) > 0 ? new Date(Number(message.date) * 1000) : new Date();
     await db.query(`INSERT INTO telegram_crm_messages(ticket_id,private_message_id,group_message_id,direction,origin,message_type,body,attachments,sent_at)
@@ -49,6 +53,13 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
             const { rows:[next] } = await pool.query("SELECT o.id,t.telegram_id FROM telegram_crm_outbox o JOIN tickets t ON t.id=o.ticket_id WHERE o.state='queued' ORDER BY o.id LIMIT 1");
             if (!next) return;
             await withClientLock(next.telegram_id, async db => {
+                await db.query(`UPDATE telegram_crm_outbox o SET state='cancelled',last_error='Условия автоответа изменились',updated_at=now()
+                    WHERE o.id=$1 AND o.state='queued' AND o.actor='telegram-ai' AND NOT EXISTS (
+                        SELECT 1 FROM telegram_crm_ai_modes a JOIN telegram_crm_messages m ON m.ticket_id=a.ticket_id
+                        WHERE a.ticket_id=o.ticket_id AND a.enabled AND o.dedupe_key='telegram-ai:'||m.id::text
+                        AND m.direction='inbound' AND m.sent_at>now()-interval '10 minutes'
+                        AND NOT EXISTS (SELECT 1 FROM telegram_crm_messages x WHERE x.ticket_id=a.ticket_id AND x.id>m.id AND (x.direction='inbound' OR x.origin IN ('manager','group','ai')))
+                    )`,[next.id]);
                 const { rows:[job] } = await db.query(`UPDATE telegram_crm_outbox o SET state='sending',updated_at=now()
                     FROM tickets t WHERE o.id=$1 AND o.state='queued' AND t.id=o.ticket_id AND t.status<>'closed'
                     RETURNING o.*,t.telegram_id,t.thread_id`, [next.id]);
@@ -67,7 +78,7 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
                 // Persist confirmed delivery before copying to the staff group.
                 await db.query('BEGIN');
                 try {
-                    await recordMessage(db,job.ticket_id,message,{origin:'manager',direction:'outbound',privateId:message.message_id});
+                    await recordMessage(db,job.ticket_id,message,{origin:job.actor==='telegram-ai'?'ai':'manager',direction:'outbound',privateId:message.message_id});
                     await db.query("UPDATE telegram_crm_outbox SET state='sent',private_message_id=$2,updated_at=now() WHERE id=$1",[job.id,message.message_id]);
                     await db.query('COMMIT');
                 } catch (error) {
@@ -79,7 +90,7 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
                     try {
                         const copied = await bot.telegram.copyMessage(groupId, String(job.telegram_id), message.message_id, {message_thread_id:Number(job.thread_id)});
                         await db.query('INSERT INTO ticket_messages(ticket_id,private_message_id,group_message_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[job.ticket_id,message.message_id,copied.message_id]);
-                        await recordMessage(db,job.ticket_id,message,{origin:'manager',direction:'outbound',privateId:message.message_id,groupId:copied.message_id});
+                        await recordMessage(db,job.ticket_id,message,{origin:job.actor==='telegram-ai'?'ai':'manager',direction:'outbound',privateId:message.message_id,groupId:copied.message_id});
                         await db.query('UPDATE telegram_crm_outbox SET group_message_id=$2,updated_at=now() WHERE id=$1',[job.id,copied.message_id]);
                     } catch (error) {
                         await db.query("UPDATE telegram_crm_outbox SET last_error='Клиенту отправлено, копия в группе не подтверждена.',updated_at=now() WHERE id=$1",[job.id]);

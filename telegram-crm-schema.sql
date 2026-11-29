@@ -28,3 +28,13 @@ CREATE TABLE IF NOT EXISTS telegram_crm_outbox (
 );
 CREATE INDEX IF NOT EXISTS telegram_crm_outbox_queued_idx ON telegram_crm_outbox(id) WHERE state='queued';
 CREATE INDEX IF NOT EXISTS telegram_crm_outbox_ticket_idx ON telegram_crm_outbox(ticket_id,id DESC);
+
+-- Per-ticket opt-in, durable cursor and revision for Telegram AI.
+CREATE TABLE IF NOT EXISTS telegram_crm_ai_modes (
+    ticket_id BIGINT PRIMARY KEY,
+    enabled BOOLEAN NOT NULL DEFAULT false,
+    cursor_id BIGINT NOT NULL DEFAULT 0,
+    revision BIGINT NOT NULL DEFAULT 0,
+    reason TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
