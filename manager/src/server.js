@@ -23,6 +23,7 @@ const { createDirectAi, transaction: directTransaction, settings: directSettings
 const { directTelegramEnabled, sendTelegramNotification, checkTelegram } = require('./telegram-notifications');
 const automation = require('./automation');
 const telegramCrm = require('./telegram-crm');
+const telegramAuto = require('./telegram-auto');
 const { createDirectPoll } = require('./direct-poll');
 
 const directAi = createDirectAi({
@@ -1647,12 +1648,28 @@ app.get('/api/telegram/threads/:id', requireAuth, requireRole('messaging'), asyn
     if(!thread)return res.status(404).json({error:'Диалог не найден.'});
     res.json(thread);
 });
+app.patch('/api/telegram/threads/:id/ai', requireAuth, requireRole('messaging'), requireRole('ai'), requireSameOrigin, async (req,res)=>{
+    const id=telegramCrm.ticketId(req.params.id),enabled=req.body?.enabled;
+    if(!id||typeof enabled!=='boolean')return res.status(400).json({error:'Некорректный режим ИИ.'});
+    if(enabled&&process.env.AI_AUTO_REPLY_ENABLED!=='true')return res.status(409).json({error:'Автоответы отключены на сервере.'});
+    if(!await telegramCrm.hasBotTables(pool))return res.status(404).json({error:'Telegram не подключён.'});
+    const saved=await directTransaction(pool,async db=>{
+        if(!await telegramAuto.lockTicket(db,id))return null;
+        const mode=await telegramAuto.setMode(db,id,enabled);
+        if(mode)await db.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'telegram.ai.mode',$2)",[req.session.user.login,id]);
+        return mode;
+    });
+    if(!saved)return res.status(409).json({error:'Диалог закрыт или отсутствует.'});
+    res.json(saved);
+});
 app.post('/api/telegram/threads/:id/reply', requireAuth, requireRole('messaging'), requireSameOrigin, async (req,res)=>{
     const id=telegramCrm.ticketId(req.params.id),body=telegramCrm.cleanText(req.body?.text),dedupe=req.body?.idempotencyKey;
     if(!id||!body||!telegramCrm.validDedupe(dedupe))return res.status(400).json({error:'Укажите сообщение до 4000 символов.'});
     if(!await telegramCrm.hasBotTables(pool))return res.status(503).json({error:'Telegram-бот ещё не подключён к базе.'});
     const saved=await directTransaction(pool,async db=>{
+        if(!await telegramAuto.lockTicket(db,id))return null;
         const job=await telegramCrm.queueReply(db,id,body,dedupe,req.session.user.login);
+        if(job)await telegramAuto.setMode(db,id,false,'Менеджер взял диалог');
         if(job)await db.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'telegram.reply.queued',$2)",[req.session.user.login,String(job.id)]);
         return job;
     });
@@ -1716,6 +1733,8 @@ async function main() {
     const directTimer = setInterval(runDirectPoll, 30000); directTimer.unref();
     void runDirectPoll();
     const telegramTimer=setInterval(()=>syncTelegramCrm().catch(()=>console.error('Telegram CRM sync failed')),10000);telegramTimer.unref();
+    const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact,enabled:()=>process.env.AI_AUTO_REPLY_ENABLED==='true'});
+    const telegramAiTimer=setInterval(()=>runTelegramAuto().catch(()=>console.error('Telegram AI processing failed')),3000);telegramAiTimer.unref();
     const retentionTimer=setInterval(()=>pruneRetainedData().catch(()=>console.error('Data retention cleanup failed')),6*60*60*1000);retentionTimer.unref();
     await pruneRetainedData().catch(()=>console.error('Data retention cleanup failed'));
 }
