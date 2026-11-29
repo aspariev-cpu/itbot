@@ -206,7 +206,7 @@ async function readPdf(bytes, collector) {
 
 async function readDocument({ bytes, extension, encoding }) {
     const collector = textCollector();
-    if (extension === '.txt') collector.append(readTxt(bytes, encoding));
+    if (['.txt', '.md'].includes(extension)) collector.append(readTxt(bytes, encoding));
     if (extension === '.docx') await readDocx(bytes, collector);
     if (extension === '.pdf') await readPdf(bytes, collector);
     if (extension === '.pdf') {
@@ -222,11 +222,11 @@ async function previewKnowledgeFile(file, encoding = 'utf-8', displayName) {
     const name = path.basename(file?.originalname || '').normalize('NFC');
     const extension = path.extname(name).toLowerCase();
     if (!Buffer.isBuffer(file?.buffer) || file.buffer.length === 0) {
-        throw new KnowledgeImportError('Выберите файл TXT, PDF или DOCX.', 400);
+        throw new KnowledgeImportError('Выберите файл TXT, Markdown, PDF или DOCX.', 400);
     }
     if (file.buffer.length > MAX_FILE_BYTES) throw new KnowledgeImportError('Максимальный размер файла — 8 МБ.', 413);
-    if (!['.txt', '.pdf', '.docx'].includes(extension)) {
-        throw new KnowledgeImportError('Поддерживаются только TXT, PDF и DOCX.', 415);
+    if (!['.txt', '.md', '.pdf', '.docx'].includes(extension)) {
+        throw new KnowledgeImportError('Поддерживаются только TXT, Markdown, PDF и DOCX.', 415);
     }
     if (!['utf-8', 'windows-1251'].includes(encoding)) {
         throw new KnowledgeImportError('Неизвестная кодировка TXT.', 400);

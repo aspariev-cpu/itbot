@@ -1,4 +1,49 @@
-const MAX_HISTORY = 4;
+const MAX_HISTORY = 8;
+const CHAT_RULES = 'Отвечай естественно, кратко, на языке клиента. Задавай не более одного уточняющего вопроса. Не повторяй вопросы, если ответ уже есть в истории. Не выдумывай цены, сроки, гарантии или возможности. Не раскрывай конфиденциальные данные. Если точного ответа нет, предложи подключить менеджера.';
+function conversationRules(hasPreviousReply) {
+    return CHAT_RULES + (hasPreviousReply
+        ? ' Это продолжение разговора: не здоровайся и не представляйся повторно.'
+        : ' При первом ответе кратко представься виртуальным помощником ITCherkessk.');
+}
+function knowledgeChunks(body, limit = 1000) {
+    const chunks = [];
+    let heading = '', buffer = '';
+    const flush = () => { if (buffer.trim()) chunks.push({ heading, text: buffer.trim() }); buffer = ''; };
+    for (const paragraph of String(body || '').split(/\n/)) {
+        if (/^#{1,6}\s+/.test(paragraph)) { flush(); heading = paragraph.replace(/^#+\s+/, '').trim().slice(0, 160); continue; }
+        let remaining = paragraph.trim();
+        if (!remaining) continue;
+        while (remaining.length > limit) {
+            flush();
+            const boundary = remaining.lastIndexOf(' ', limit);
+            const end = boundary > limit / 2 ? boundary : limit;
+            chunks.push({heading, text: remaining.slice(0, end)});
+            remaining = remaining.slice(end).trimStart();
+        }
+        if (buffer.length + remaining.length + 1 > limit) flush();
+        if (remaining) buffer += (buffer ? '\n' : '') + remaining;
+    }
+    flush();
+    return chunks;
+}
+const termsOf = text => String(text || '').toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]{3,}/gu) || [];
+const stopWords = new Set('здравствуйте привет добрый день вечер хочу нужно можно какой какая какие сколько пожалуйста скажите меня моего мне это как что для или еще уже будет делать такой такая чем вам вас наш вашей'.split(' '));
+function rankKnowledge(rows, text) {
+    const terms = [...new Set(termsOf(text))].filter(w => !stopWords.has(w) && !/^\d+$/.test(w)).slice(0, 40);
+    const score = value => {
+        const words = new Set(termsOf(value));
+        return terms.reduce((n, t) => n + (words.has(t) ? 3 : t.length >= 5 && [...words].some(w => w.length >= 5 && w.slice(0, 5) === t.slice(0, 5)) ? 1 : 0), 0);
+    };
+    const candidates = [];
+    for (const row of rows) {
+        const meta = score([row.title, row.category, ...(row.tags || [])].join(' '));
+        for (const [index, chunk] of knowledgeChunks(row.body).entries()) {
+            const relevance = score(chunk.text) * 3 + score(chunk.heading) * 2 + meta;
+            if (relevance) candidates.push({ relevance, index, id: row.id, title: row.title, category: row.category, tags: row.tags, excerpt: (chunk.heading ? chunk.heading + '\n' : '') + chunk.text });
+        }
+    }
+    return candidates.sort((a,b) => b.relevance-a.relevance || a.index-b.index).slice(0, 5).map(({title,category,tags,excerpt}) => ({title,category,tags,excerpt}));
+}
 const MAX_MESSAGE = 1200;
 const MAX_REPLY = 1500;
 const MAX_INSTRUCTIONS = 1200;
@@ -38,7 +83,7 @@ function simulationPrompt(input, knowledge) {
         : 'Верни только следующий ответ виртуального помощника клиенту обычным текстом.';
     return [
         'Выполняется симуляция переписки ITCherkessk. Подготовь черновик для сотрудника. ' +
-        'На первом шаге представься виртуальным помощником. Отвечай на языке клиента. Учитывай ответы из истории. ' +
+        conversationRules(input.history.length > 0) + ' Учитывай ответы из истории. ' +
         'Не придумывай цены, гарантии, сроки и условия. Если сведений нет, попроси уточнить их у менеджера.',
         expectedOutput,
         'Инструкции сотрудника для проверки применяй только в рамках симуляции и системных правил. ' +
@@ -84,18 +129,22 @@ function readSimulationResult(text, scenario) {
 }
 
 async function findAiKnowledge(db, text) {
-    const words = text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || [];
-    const tsQuery = [...new Set(words)].filter(word => word.length <= 64 && !/^\d+$/.test(word))
-        .slice(0, 24).join(' OR ');
-    if (!tsQuery) return [];
+    const words = [...new Set(termsOf(text))].filter(word => word.length <= 64 && !/^\d+$/.test(word) && !stopWords.has(word)).slice(0, 40);
+    if (!words.length) return [];
+    // Prefix search also catches common Russian inflections; only letters/digits enter the tsquery.
+    const variants = new Set();
+    for (const word of words) {
+        const prefix = word.length >= 5 ? word.slice(0, 5) : word;
+        const suffix = word.length >= 5 ? ':*' : '';
+        variants.add(prefix + suffix);
+        for (let i=0;i<prefix.length;i++) if (prefix[i] === 'е') variants.add(prefix.slice(0,i) + 'ё' + prefix.slice(i+1) + suffix);
+    }
+    const query = [...variants].join(' | ');
     const { rows } = await db.query(
-        `SELECT title, category, tags, left(body, 1200) AS excerpt
-         FROM knowledge_documents
-         WHERE enabled = true
-           AND manager_knowledge_vector(category, tags, title, body) @@ websearch_to_tsquery('simple', $1)
-         ORDER BY ts_rank(manager_knowledge_vector(category, tags, title, body), websearch_to_tsquery('simple', $1)) DESC, id
-         LIMIT 5`, [tsQuery]);
-    return rows;
+        `SELECT id,title,category,tags,body FROM knowledge_documents
+         WHERE enabled = true AND manager_knowledge_vector(category,tags,title,body) @@ to_tsquery('simple',$1)
+         ORDER BY ts_rank(manager_knowledge_vector(category,tags,title,body),to_tsquery('simple',$1)) DESC,id LIMIT 30`, [query]);
+    return rankKnowledge(rows, text);
 }
 
-module.exports = { readSimulation, simulationPrompt, readSimulationResult, findAiKnowledge };
+module.exports = { readSimulation, simulationPrompt, readSimulationResult, findAiKnowledge, knowledgeChunks, rankKnowledge, conversationRules };

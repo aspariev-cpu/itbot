@@ -1,3 +1,4 @@
+const { conversationRules } = require('./ai-simulation');
 const { queueDirectTelegram } = require('./telegram-notifications');
 const { saveSharedContacts } = require('./direct-contacts');
 
@@ -20,7 +21,8 @@ const redact = text => String(text || '')
 
 function replyInstructions(history, knowledge) {
     return [
-        'Подготовь следующий ответ клиенту ITCherkessk на языке клиента. Учитывай историю, не повторяй уже заданные вопросы.',
+        'Подготовь следующий ответ клиенту ITCherkessk на языке клиента.',
+        conversationRules(history.some(message => message.direction === 'outbound')),
         'Опирайся на предоставленные справочные материалы. Не обещай цены, сроки, скидки, оплату, гарантии или договорённости.',
         'Для непонятного или сложного обращения, просьбы о человеке, жалобы, оплаты или вопроса без надёжного ответа укажи handoff=true.',
         'lead заполняй только когда клиент явно просит выполнить проект и уже описал предмет заявки. В evidence скопируй фразу клиента без изменений.',
@@ -282,7 +284,7 @@ function createDirectAi({ pool, generate, findKnowledge, sendMessage, automaticA
             const query = [text, ...history.slice(-4).reverse().map(row => row.text)].map(redact).join('\n');
             const knowledge = await findKnowledge(pool, query);
             try {
-                chosen = await generate(replyInstructions(history, knowledge));
+                chosen = await generate(replyInstructions(history, knowledge), { systemAppend: conversationRules(history.some(message => message.direction === 'outbound')) });
                 decision = readReply(chosen.text, history);
                 if (!decision || decision.handoff) reason = 'Ответ требует проверки менеджером.';
             } catch (error) {
