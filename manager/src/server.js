@@ -61,6 +61,9 @@ const sessionMiddleware = session({
     store: new PgSession({ pool, createTableIfMissing: true, tableName: 'web_sessions' }),
     cookie: { httpOnly: true, secure: production, sameSite: 'lax', maxAge: 8 * 60 * 60 * 1000 }
 });
+for (const page of ['privacy', 'terms', 'data-deletion']) {
+    app.get('/' + page, (_req, res) => res.sendFile(path.join(__dirname, '../views/legal', page + '.html')));
+}
 app.use(sessionMiddleware);
 io.engine.use(sessionMiddleware);
 app.get('/webhooks/instagram', (req, res) => {

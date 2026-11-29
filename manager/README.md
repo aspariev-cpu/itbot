@@ -30,6 +30,27 @@ CRM для Instagram `@itcherkessk` и Telegram. Manager работает из �
 
 ## Instagram и Meta
 
+### Публичные документы для Meta App Review
+
+Документы доступны по HTTPS без входа, на русском и английском. В Meta App Dashboard → App settings → Basic укажите:
+
+| Поле | URL |
+| --- | --- |
+| Privacy Policy URL | `https://itcherkessk-manager.onrender.com/privacy` |
+| Terms of Service URL | `https://itcherkessk-manager.onrender.com/terms` |
+| User Data Deletion | `https://itcherkessk-manager.onrender.com/data-deletion` |
+
+Для User Data Deletion выберите вариант **Data Deletion Instructions URL**. Страница описывает ручной запрос и не реализует автоматический callback со статусом удаления. [Настройки Meta](https://developers.facebook.com/documentation/development/create-an-app/app-dashboard/basic-settings) · [Требования к callback](https://developers.facebook.com/documentation/development/create-an-app/app-dashboard/data-deletion-callback)
+
+До отправки на проверку владелец должен дополнить документы:
+
+- Подтвердить юридическое наименование или ФИО оператора и применимые контактные реквизиты, включая адрес, если он подлежит раскрытию.
+- Указать рабочий email для обращений о данных и проверить, что указанные Direct и чат с ботом регулярно проверяются. В App Dashboard также укажите Contact Email для уведомлений Meta.
+- Подтвердить фактические сроки хранения для разных категорий данных, резервных копий и документов. Описать порядок исполнения и подтверждения запросов, включая записи Telegram, связанные с исходной заявкой бота.
+- Если применимые правила этого требуют, добавить сведения о представителе или ответственном за данные, основаниях обработки, международной передаче и порядке подачи жалоб.
+
+### Подключение Instagram
+
 Настройки собственного аккаунта: `INSTAGRAM_ACCESS_TOKEN`, `INSTAGRAM_ACCOUNT_ID=17841449292481728`, `META_GRAPH_API_VERSION=v27.0`. Не помещайте токен в URL, исходники или браузер. Проверенные в PowerShell чтения не гарантируют права на запись: Meta должна выдать разрешения для `instagram_content_publish`, `instagram_manage_messages`, `instagram_manage_comments` и `instagram_manage_insights` в соответствии с функцией и типом токена.
 
 Перед отправкой Direct соблюдайте окно ответа Meta. ИИ не имеет пути прямой отправки. Публикацию, ответ в Direct и комментарий интерфейс отправляет только после отдельного действия и подтверждения. Вебхуки используют `META_APP_SECRET` для проверки подписи; задайте собственный случайный `META_WEBHOOK_VERIFY_TOKEN`, укажите URL `https://<ваш-домен>/webhooks/instagram` в Meta и подпишите нужные поля/аккаунт. Для доставки реальных событий Meta может требовать Live Mode, Advanced Access и App Review.

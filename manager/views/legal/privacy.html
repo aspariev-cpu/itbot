@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Как ITCherkessk Manager обрабатывает данные Instagram и Telegram. How ITCherkessk Manager handles Instagram and Telegram data.">
+    <title>Политика конфиденциальности / Privacy Policy — ITCherkessk Manager</title>
+    <link rel="stylesheet" href="/legal.css">
+</head>
+<body>
+    <header class="masthead"><div class="shell">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">IC</span> ITCherkessk Manager</div>
+        <nav class="language-nav" aria-label="Язык / Language">
+            <a href="#ru" lang="ru" aria-label="Русский">RU</a>
+            <a href="#en" lang="en" aria-label="English">EN</a>
+        </nav>
+    </div></header>
+    <main class="shell">
+        <article id="ru" lang="ru" aria-labelledby="title-ru" tabindex="-1">
+            <h1 id="title-ru">Политика конфиденциальности</h1>
+            <p>ITCHerkessk использует Manager для работы с обращениями в Instagram и Telegram, ведения клиентских карточек и управления профессиональным аккаунтом <a href="https://www.instagram.com/itcherkessk/">@itcherkessk</a>. Эта политика описывает обработку данных в Manager.</p>
+
+            <h2>Какие данные поступают в Manager</h2>
+            <ul>
+                <li><strong>Instagram.</strong> Через Meta Graph API и вебхуки Manager получает доступные приложению идентификаторы, имена профилей, переписку Direct, комментарии, отметки времени и данные о вложениях. Для профессионального аккаунта доступны публикации и статистика. Система может сохранять содержимое событий Meta для обработки и диагностики.</li>
+                <li><strong>Telegram.</strong> Manager получает из базы бота идентификаторы пользователей и заявок, имена или username, текст переписки, статусы и доступные метаданные вложений. Ответы из CRM отправляются через бота. Переписка может быть доступна сотрудникам в закрытой рабочей группе Telegram.</li>
+                <li><strong>Клиентские записи.</strong> В CRM могут сохраняться предоставленные вами контакты, описание проекта, заявки, заметки и документы, которые сотрудники добавляют при работе с обращением.</li>
+                <li><strong>Доступ сотрудников.</strong> Manager хранит данные учётных записей, роли, хеши паролей сотрудников, данные сессий и журнал действий. Для входа используется сессионный cookie. Эти публичные страницы не запускают сессию и не загружают сторонние скрипты.</li>
+            </ul>
+
+            <h2>Для чего используются данные</h2>
+            <p>Мы используем данные, чтобы отвечать на обращения, передавать их сотрудникам, вести историю работы и заявки, публиковать материалы, обрабатывать комментарии, просматривать статистику и диагностировать ошибки интеграций. Доступ к CRM ограничен ролями сотрудников.</p>
+
+            <h2>Хостинг, хранение и ИИ</h2>
+            <p>Manager работает на Render. История, учётные записи и записи CRM хранятся в PostgreSQL на Neon. Загруженные через Manager документы и медиа могут храниться в приватном S3-совместимом хранилище, если оно подключено. Meta и Telegram получают данные, необходимые для обмена сообщениями и работы соответствующих интеграций.</p>
+            <p>При использовании функций ИИ Groq может получать текст запроса, выбранные фрагменты переписки и материалы базы знаний для подготовки черновика ответа или анализа. При обработке переписки Manager маскирует распознаваемые телефоны, адреса электронной почты и имена пользователей. Другие сведения могут оставаться в тексте. Запрос, запущенный сотрудником вручную, может обрабатываться другим выбранным провайдером. Передача контекста резервному провайдеру требует отдельного разрешения администратора. Автоматическая отправка ответов в Instagram также включается отдельно.</p>
+
+            <h2>Хранение, доступ и удаление</h2>
+            <p>Периодическая очистка части записей включается отдельной настройкой и охватывает только некоторые категории данных. Хранение записей зависит от их вида и действующих настроек сервиса. При рассмотрении запроса отдельно проверяется, какие записи можно удалить, в том числе связанные данные Telegram и документы.</p>
+            <p>Чтобы запросить доступ к данным, исправление или удаление, напишите в Direct <a href="https://www.instagram.com/itcherkessk/">@itcherkessk</a> или в существующий диалог с Telegram-ботом ITCherkessk. Порядок действий описан на странице <a href="/data-deletion#ru">«Удаление данных»</a>.</p>
+        </article>
+
+        <article id="en" lang="en" aria-labelledby="title-en" tabindex="-1">
+            <h1 id="title-en">Privacy Policy</h1>
+            <p>ITCHerkessk uses Manager to handle enquiries on Instagram and Telegram, maintain customer records and manage the <a href="https://www.instagram.com/itcherkessk/">@itcherkessk</a> professional account. This policy describes how Manager handles data.</p>
+
+            <h2>What data Manager receives</h2>
+            <ul>
+                <li><strong>Instagram.</strong> Through the Meta Graph API and webhooks, Manager receives identifiers, profile names, Direct messages, comments, timestamps and attachment details available to the app. It also retrieves content and insights for the professional account. Manager may store Meta event payloads to process events and diagnose issues.</li>
+                <li><strong>Telegram.</strong> Manager reads user and ticket identifiers, names or usernames, message text, status information and available attachment metadata from the bot's database. CRM replies are sent through the bot. Staff may also see correspondence in a private Telegram work group.</li>
+                <li><strong>Customer records.</strong> The CRM may store contact details you provide, project descriptions, requests, notes and documents added by staff handling enquiries.</li>
+                <li><strong>Staff access.</strong> Manager stores account information, roles, staff password hashes, session data and an activity log. Sign-in uses a session cookie. These public pages do not start a session or load third-party scripts.</li>
+            </ul>
+
+            <h2>How data is used</h2>
+            <p>We use data to respond to enquiries, assign them to staff, keep case histories and requests, publish content, handle comments, view insights and diagnose integration errors. Staff access to the CRM is limited by role.</p>
+
+            <h2>Hosting, storage and AI</h2>
+            <p>Manager runs on Render. Conversation history, accounts and CRM records are stored in PostgreSQL on Neon. Documents and media uploaded through Manager may be stored in private S3-compatible storage if configured. Meta and Telegram receive data needed to exchange messages and operate the respective integrations.</p>
+            <p>When AI features are used, Groq may receive the prompt, selected conversation excerpts and knowledge base material to draft a response or analysis. Manager masks recognised phone numbers, email addresses and usernames when preparing conversation text. Other details may remain in the text. Staff may select another provider for a request they run manually. Sharing context with a fallback provider requires separate administrator permission. Automatic Instagram replies are also enabled separately.</p>
+
+            <h2>Retention, access and deletion</h2>
+            <p>Periodic cleanup is configurable and covers only certain categories of records. Retention depends on the record type and the service's current settings. When reviewing a request, we look separately at what can be deleted, including linked Telegram records and documents.</p>
+            <p>To request access, correction or deletion, send a Direct message to <a href="https://www.instagram.com/itcherkessk/">@itcherkessk</a> or use your existing chat with the ITCherkessk Telegram bot. See <a href="/data-deletion#en">Data Deletion</a> for instructions.</p>
+        </article>
+    </main>
+    <footer><nav class="shell document-nav" aria-label="Документы / Documents">
+        <a href="/privacy" aria-current="page">Конфиденциальность / Privacy</a>
+        <a href="/terms">Условия / Terms</a>
+        <a href="/data-deletion">Удаление данных / Data Deletion</a>
+    </nav></footer>
+</body>
+</html>
