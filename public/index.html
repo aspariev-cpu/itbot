@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0a0c18">
+    <title>IT Черкесск</title>
+    <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="/demo/demo.css">
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script type="module" src="/app.js"></script>
+</head>
+<body>
+    <header class="site-header shell">
+        <a class="brand" href="#home" aria-label="IT Черкесск, главная"><span class="brand-mark" aria-hidden="true">IT</span> Черкесск</a>
+        <a class="header-link" href="#builder">Создать проект <span aria-hidden="true">↗</span></a>
+    </header>
+    <main class="shell">
+        <section id="home" class="page">
+            <section class="hero" aria-labelledby="hero-title">
+                <div class="hero-content">
+                    <h1 id="hero-title">Представьте.<br><em>Мы реализуем.</em></h1>
+                    <p>От идеи до готового продукта. Откройте возможности цифровизации вашего бизнеса</p>
+                    <button type="button" class="primary" data-contact="general">Обсудить мой проект <span aria-hidden="true">↗</span></button>
+                </div>
+                <div class="hero-art" aria-hidden="true"><div class="orb"></div><div class="orb-ring"></div></div>
+            </section>
+            <section class="catalog-section" aria-labelledby="ready-title">
+                <h2 id="ready-title">Готовые решения</h2>
+                <div id="ready" class="cards ready-cards"></div>
+            </section>
+            <section class="catalog-section" aria-labelledby="custom-title">
+                <h2 id="custom-title">Индивидуальная разработка</h2>
+                <div id="custom" class="cards"></div>
+            </section>
+            <a class="builder-banner" href="#builder"><strong>Создайте свой проект</strong><span>Выберите направления и возможности <b aria-hidden="true">↗</b></span></a>
+        </section>
+
+        <section id="detail" class="page" hidden>
+            <a class="back" href="#home">← Каталог</a>
+            <div id="detailCover" class="detail-cover"></div>
+            <h1 id="serviceName"></h1>
+            <p id="description"></p>
+            <div class="actions">
+                <button type="button" id="serviceContact" class="primary">Связаться с разработчиком <span aria-hidden="true">↗</span></button>
+                <a id="demoLink" class="secondary" hidden>Интерактивная демонстрация</a>
+                <a id="presentation" class="secondary" target="_blank" rel="noopener" hidden>Смотреть презентацию</a>
+                <button type="button" id="showVideo" class="secondary" hidden>Смотреть проморолик</button>
+            </div>
+            <div id="player" class="player" hidden>
+                <video id="video" controls playsinline preload="none" aria-label="Проморолик"></video>
+                <button id="playVideo" type="button" class="secondary" hidden>Запустить видео</button>
+                <p id="videoError" role="status" hidden>Не удалось загрузить проморолик.</p>
+            </div>
+            <ul id="features" class="features"></ul>
+        </section>
+
+        <section id="builder" class="page" hidden>
+            <a class="back" href="#home">← Каталог</a>
+            <h1>Создайте свой проект</h1>
+            <p>Выберите направления и добавьте нужные функции.</p>
+            <div class="builder-layout">
+                <div id="directions" class="directions"></div>
+                <aside class="blueprint" aria-labelledby="blueprint-title">
+                    <h2 id="blueprint-title">Ваш проект</h2>
+                    <p id="emptyProject">Выбранные направления и функции появятся здесь.</p>
+                    <ul id="components"></ul>
+                    <button type="button" id="builderContact" class="primary">Обсудить мой проект <span aria-hidden="true">↗</span></button>
+                </aside>
+            </div>
+        </section>
+
+        <section id="demo" class="page demo" hidden>
+            <a id="demoBack" class="back" href="#home">← Каталог</a>
+            <div class="demo-meta"><strong id="demoName"></strong><span>Демонстрационный режим</span></div>
+            <div id="demoProgress" class="demo-progress" aria-hidden="true"></div>
+            <h1 id="demoHeading"></h1>
+            <p id="demoHint" aria-live="polite"></p>
+            <div id="demoViewport">
+                <div id="demoStage"><img id="demoScreen" alt=""><div id="demoOverlay"></div></div>
+            </div>
+            <p id="demoError" role="status" hidden>Не удалось загрузить экран демонстрации.</p>
+            <div id="demoResult" class="demo-result" hidden>
+                <h2>50 изделий учтено</h2>
+                <p>Администратор создал задание, вязальщик внёс выработку, а система обновила прогресс. Все участники видят актуальные данные, а история доступна в отчётах.</p>
+                <div class="actions">
+                    <button type="button" class="primary" id="demoContact">Хочу такую систему <span aria-hidden="true">↗</span></button>
+                    <button type="button" class="secondary" id="restartDemo">Повторить демо</button>
+                    <a class="secondary" href="#home">Вернуться в каталог</a>
+                </div>
+            </div>
+        </section>
+    </main>
+    <aside id="notice" class="notice" hidden>
+        <p id="status" role="status" aria-live="polite"></p>
+        <button type="button" id="openChat" class="secondary" hidden>Открыть чат с ботом</button>
+    </aside>
+    <nav class="bottom-nav" aria-label="Основная навигация">
+        <a href="#home"><span aria-hidden="true">⌂</span>Каталог</a>
+        <a href="#builder"><span aria-hidden="true">⊞</span>Конструктор</a>
+        <button type="button" id="navContact"><span aria-hidden="true">◌</span>Связаться</button>
+    </nav>
+</body>
+</html>
