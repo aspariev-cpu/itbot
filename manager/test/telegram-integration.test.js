@@ -181,3 +181,27 @@ test('Telegram outbox sends the current AI reply and cancels a reply superseded 
         [String(outdated.id), 'cancelled', false], [String(current.id), 'sent', true]
     ]);
 });
+
+test('Telegram auto replies without the CRM being opened, and reading the thread does not take it over', async t => {
+    const { db } = await setup(t);
+    const row = await ticket(db);
+    const auto = require('../src/telegram-auto');
+    const run = auto.createTelegramAuto({
+        pool: db, transaction: action => action(db), knowledge: async () => [], redact, wake: () => {},
+        generate: async () => ({ text: '{"reply":"Чем помочь?","handoff":false}' })
+    });
+    const record = (id, origin, direction) => bot.recordMessage(db, row.id,
+        { message_id: id, text: 'Сообщение', date: Math.floor(Date.now()/1000) },
+        { origin, direction, privateId: id });
+    await record(101, 'client', 'inbound');
+    await run();
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM telegram_crm_outbox WHERE actor='telegram-ai'")).rows[0].n, 1);
+    assert.equal((await crm.getThread(db, row.id)).ai.enabled, true);
+    assert.equal((await crm.getThread(db, row.id)).ai.enabled, true);
+
+    await record(102, 'group', 'outbound');
+    await record(103, 'client', 'inbound');
+    await run();
+    assert.equal((await crm.getThread(db, row.id)).ai.enabled, false);
+    assert.equal((await db.query("SELECT state FROM telegram_crm_outbox WHERE actor='telegram-ai'")).rows[0].state, 'cancelled');
+});

@@ -1722,7 +1722,6 @@ async function main() {
     let phase = 'database migration';
     try {
         await migrate();
-        await syncTelegramCrm().catch(()=>console.error('Telegram initial sync failed'));
         phase = 'HTTP listener';
         const { once } = require('node:events');
         const listening = once(server, 'listening');
@@ -1748,19 +1747,15 @@ async function main() {
     // const directTimer = setInterval(runDirectPoll, 30000);
 // directTimer.unref();
 // void runDirectPoll();
-    const telegramTimer=setInterval(()=>syncTelegramCrm().catch(()=>console.error('Telegram CRM sync failed')),10000);telegramTimer.unref();
+    const syncTelegram = () => syncTelegramCrm().catch(() => console.error('Telegram CRM sync failed'));
     const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact});
-    const telegramAiTimer = setInterval(() => {
-    runTelegramAuto().catch(error => {
-        console.error('Telegram AI processing failed:', {
-            name: error.name,
-            code: error.code,
-            message: error.message
-        });
-    });
-}, 10000);
-
-telegramAiTimer.unref();
+    const processTelegramAi = () => runTelegramAuto().catch(() => console.error('Telegram AI processing failed'));
+    const telegramTimer = setInterval(syncTelegram, 10000);
+    telegramTimer.unref();
+    const telegramAiTimer = setInterval(processTelegramAi, 2000);
+    telegramAiTimer.unref();
+    void processTelegramAi();
+    void syncTelegram();
     const retentionTimer=setInterval(()=>pruneRetainedData().catch(()=>console.error('Data retention cleanup failed')),6*60*60*1000);retentionTimer.unref();
     await pruneRetainedData().catch(()=>console.error('Data retention cleanup failed'));
 }

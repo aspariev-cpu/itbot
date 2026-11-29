@@ -51,6 +51,12 @@ let httpServer;
 let ready = false;
 let crmTimer;
 const runCrmOutbox = crmBridge.createOutboxWorker({pool,bot,groupId:GROUP_ID,withClientLock,logError});
+function startCrmOutbox() {
+    ready = true;
+    void runCrmOutbox();
+    crmTimer = setInterval(runCrmOutbox, 1500);
+    crmTimer.unref();
+}
 function wakeManager() { crmBridge.wakeService(process.env.CRM_MANAGER_URL); }
 
 function logError(operation, error) {
@@ -433,7 +439,10 @@ async function relay(db, ctx, row, fromClient) {
         await crmBridge.recordMessage(db,row.id,message,{origin:fromClient?'client':'group',direction:fromClient?'inbound':'outbound',privateId:fromClient?message.message_id:duplicate.copy,groupId:fromClient?duplicate.copy:message.message_id});
         return;
     }
-    if (fromClient) await crmBridge.recordMessage(db,row.id,message,{origin:'client',direction:'inbound',privateId:message.message_id});
+    if (fromClient) {
+        await crmBridge.recordMessage(db,row.id,message,{origin:'client',direction:'inbound',privateId:message.message_id});
+        wakeManager();
+    }
     const reply = rows.find(pair => Number(pair.original) === replyId);
     const extra = {
         ...(fromClient ? { message_thread_id: Number(row.thread_id) } : {}),
@@ -447,7 +456,7 @@ async function relay(db, ctx, row, fromClient) {
         [row.id, fromClient ? message.message_id : copy.message_id, fromClient ? copy.message_id : message.message_id]
     );
     await crmBridge.recordMessage(db,row.id,message,{origin:fromClient?'client':'group',direction:fromClient?'inbound':'outbound',privateId:fromClient?message.message_id:copy.message_id,groupId:fromClient?copy.message_id:message.message_id});
-    wakeManager();
+    if (!fromClient) wakeManager();
 }
 
 async function reopenTicket(db, row) {
@@ -492,7 +501,10 @@ bot.on('message', async ctx => {
                 );
                 if (previous.rowCount) {
                     const {rows:[saved]} = await db.query('SELECT m.ticket_id,m.group_message_id FROM ticket_messages m JOIN tickets t ON t.id=m.ticket_id WHERE t.telegram_id=$1 AND m.private_message_id=$2 ORDER BY m.ticket_id DESC LIMIT 1',[ctx.from.id,message.message_id]);
-                    if (saved) await crmBridge.recordMessage(db,saved.ticket_id,message,{origin:'client',direction:'inbound',privateId:message.message_id,groupId:saved.group_message_id});
+                    if (saved) {
+                        await crmBridge.recordMessage(db,saved.ticket_id,message,{origin:'client',direction:'inbound',privateId:message.message_id,groupId:saved.group_message_id});
+                        wakeManager();
+                    }
                     return;
                 }
                 if (row.status === 'closed') row = await reopenTicket(db, row);
@@ -529,13 +541,9 @@ async function main() {
             secret_token: webhookSecret,
             allowed_updates: updates
         });
-        ready = true;
-        crmTimer = setInterval(runCrmOutbox, 3000);
-        crmTimer.unref();
+        startCrmOutbox();
     } else {
-        crmTimer = setInterval(()=>{if(ready)runCrmOutbox();},3000);
-        crmTimer.unref();
-        await bot.launch({ allowedUpdates: updates }, () => { ready = true; });
+        await bot.launch({ allowedUpdates: updates }, startCrmOutbox);
     }
 }
 
