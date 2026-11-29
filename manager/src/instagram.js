@@ -75,13 +75,13 @@ async function request(path, params = {}, signal = AbortSignal.timeout(15000), m
         const metaSubcode = Number.isInteger(meta.error_subcode) ? meta.error_subcode : null;
         const limited = response.status === 429 || [4,17,32,613,80002].includes(metaCode);
         const noControl = metaSubcode === 2534037;
-        const windowClosed = metaSubcode === 2018278;
+        const windowClosed = (metaCode === 10 && metaSubcode === 2534022) || metaSubcode === 2018278;
         const status = response.status === 401 || [102,190].includes(metaCode) ? 401 : limited ? 429 :
             noControl || windowClosed || response.status === 403 || [10,200,294].includes(metaCode) ? 403 : 502;
         const message = status === 401 ? 'Токен Instagram недействителен или отозван.'
             : status === 429 ? 'Meta временно ограничила частоту запросов.'
                 : noControl ? 'Приложение не управляет этим диалогом в Meta Conversation Routing.'
-                : windowClosed ? 'Meta отклонила ответ за пределами разрешённого окна.'
+                : windowClosed ? 'Meta считает окно ответа закрытым для этого получателя и подключения. Если входящее свежее, проверьте подписку аккаунта и маршрутизацию в Meta.'
                 : status === 403 ? 'Meta не разрешила операцию. Проверьте права и доступность получателя.' : 'Meta отклонила запрос Instagram.';
         throw new InstagramApiError(message, { status,metaCode,metaSubcode,httpStatus:response.status,
             description:safeDescription(meta.message,token),

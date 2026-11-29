@@ -204,6 +204,24 @@ test('20x without a Meta message ID and network/timeout failures are ambiguous, 
     }
 });
 
+test('Meta code 10 / 2534022 is a messaging-window refusal and does not retry or switch endpoints', async t => {
+    const fetch = t.mock.method(global, 'fetch', async () => Response.json({
+        error: { code: 10, error_subcode: 2534022, message: 'This message is sent outside of allowed window.' }
+    }, { status: 400 }));
+    await assert.rejects(instagram.sendMessage('987', 'Проверка'), error => {
+        assert.equal(error.status, 403);
+        assert.equal(error.httpStatus, 400);
+        assert.equal(error.metaCode, 10);
+        assert.equal(error.metaSubcode, 2534022);
+        assert.equal(error.uncertain, false);
+        assert.equal(error.transient, false);
+        assert.match(error.message, /Meta считает окно ответа закрытым/);
+        return true;
+    });
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(new URL(fetch.mock.calls[0].arguments[0]).pathname, '/v27.0/1234567890/messages');
+});
+
 test('self IDs, lossy numeric IDs and non-HTTPS attachments are rejected without contacting Meta', async t => {
     const fetch = t.mock.method(global,'fetch',async () => { throw Error('Unexpected fetch'); });
     for (const id of ['17841449292481728','1234567890',987]) await assert.rejects(instagram.sendMessage(id,'test'),{status:400});
