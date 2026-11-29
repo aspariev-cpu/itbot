@@ -93,8 +93,8 @@ async function queueReply(db, clientId, inboundId, mode) {
         'INSERT INTO direct_ai_replies(client_id,inbound_id,queued_mode) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING inbound_id',
         [clientId, inboundId, mode]);
     if (rows.length) {
-        await db.query("INSERT INTO job_queue(kind,payload,run_at) VALUES('direct_ai',$1,now()+interval '8 seconds')",
-            [JSON.stringify({ inboundId })]);
+        await db.query("INSERT INTO job_queue(kind,payload,run_at) VALUES('direct_ai',$1,now()+interval '3 seconds')",
+    [JSON.stringify({ inboundId })]);
     }
 }
 
