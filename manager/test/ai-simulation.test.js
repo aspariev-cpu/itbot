@@ -20,7 +20,7 @@ test('simulation preserves ordered test turns and enforces the context limits', 
     assert.equal(context.customerMessage, sample.message);
     assert.equal(context.testInstructions, sample.instructions);
     assert.equal(context.knowledge[0].excerpt, 'Подготовка отчётов');
-    assert.throws(() => readSimulation({ ...sample, history: Array(5).fill(sample.history[0]) }));
+    assert.throws(() => readSimulation({ ...sample, history: Array(9).fill(sample.history[0]) }));
     assert.throws(() => readSimulation({ ...sample, history: [{ role: 'system', message: 'test' }] }));
     assert.throws(() => readSimulation({ ...sample, message: 'x'.repeat(1201) }));
 });
