@@ -116,7 +116,7 @@ function mountAiSimulation(root) {
         '<label>Сообщение от клиента<textarea name="message" rows="3" required maxlength="1200"></textarea></label>',
         '<div class="inline-form"><button class="button primary" type="submit">Получить тестовый ответ</button>',
         '<button class="button" type="button" data-reset>Сбросить переписку</button></div>',
-        '<p class="muted" role="status">Модель учитывает до четырёх предыдущих обменов сообщениями.</p>',
+        '<p class="muted" role="status">Модель учитывает до восьми предыдущих обменов сообщениями.</p>',
         '</form>'
     ].join('');
     root.querySelector('#aiCompareResults').closest('section').before(panel);
@@ -210,7 +210,7 @@ function mountAiSimulation(root) {
 
             transcript.append(turn);
             transcript.scrollTop = transcript.scrollHeight;
-            history = [...history, { message, reply: result.reply.slice(0, 1500) }].slice(-4);
+            history = [...history, { message, reply: result.reply.slice(0, 1500) }].slice(-8);
             fields.message.value = '';
             status.textContent = 'Ответ получен. Добавьте следующее сообщение от клиента.';
         } catch (error) {
@@ -223,6 +223,36 @@ function mountAiSimulation(root) {
 }
 
 async function renderKnowledge(root) {
+    const panel = document.createElement('article');
+    panel.className = 'panel knowledge-panel';
+    panel.innerHTML = `<h2>Единая база знаний ITCherkessk</h2><p class="muted">Вставьте один документ. Разделяйте темы заголовками # или ##. ИИ подбирает подходящие фрагменты из всего текста.</p>
+        <form class="draft-form"><label>Основной документ<textarea name="body" rows="22" maxlength="50000" required></textarea></label>
+        <p data-length class="muted"></p><label>Импорт TXT, MD, PDF, DOCX<input type="file" accept=".txt,.md,.pdf,.docx" data-file></label>
+        <div class="inline-form"><button type="button" class="button" data-import>Извлечь текст</button><button class="button primary" type="submit">Сохранить документ</button><button type="button" class="button" data-export>Экспорт TXT</button><button type="button" class="button" data-versions>История версий</button></div>
+        <p data-status role="status" class="muted">Загрузка…</p></form><div data-history></div><details><summary>Предыдущие отдельные материалы</summary><div data-legacy><article class="placeholder-panel"></article></div></details>`;
+    root.querySelector('.placeholder-panel').replaceWith(panel);
+    const form=panel.querySelector('form'), body=form.elements.body, feedback=panel.querySelector('[data-status]');
+    const file=panel.querySelector('[data-file]'), save=form.querySelector('[type=submit]'), load=panel.querySelector('[data-import]');
+    const versions=panel.querySelector('[data-versions]'), history=panel.querySelector('[data-history]');
+    let current=null, busy=false;
+    const updateLength=()=>panel.querySelector('[data-length]').textContent=body.value.length+' / 50 000 символов';
+    const lock=value=>{busy=value;body.readOnly=value||!canManageSettings;save.disabled=load.disabled=file.disabled=value||!canManageSettings;versions.disabled=value||!current;};
+    body.oninput=updateLength;
+    lock(true);
+    try { ({document:current}=await api('/api/knowledge/main')); body.value=current?.body||''; feedback.textContent=current?'Обновлено: '+new Date(current.updated_at).toLocaleString('ru-RU'):'Документ ещё не сохранён.'; updateLength(); lock(false); }
+    catch(e){feedback.textContent=e.message;return;}
+    form.onsubmit=async event=>{event.preventDefault();if(busy||!canManageSettings)return;lock(true);try{
+        ({document:current}=await api('/api/knowledge/main',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({body:body.value,expectedUpdatedAt:current?.updated_at||null})}));
+        feedback.textContent='Документ сохранён. Поиск использует новую версию.';history.replaceChildren();
+    }catch(e){feedback.textContent=e.message;}finally{lock(false);}};
+    load.onclick=async()=>{if(busy||!canManageSettings)return;if(!file.files[0]){feedback.textContent='Выберите файл.';return;}if(body.value.trim()&&!confirm('Заменить текст в редакторе?'))return;lock(true);try{const data=new FormData();data.append('file',file.files[0]);data.append('name',file.files[0].name);data.append('encoding','utf-8');const result=await api('/api/knowledge/import-preview',{method:'POST',body:data});body.value=result.body;updateLength();feedback.textContent=result.truncated?'Импорт ограничен 50 000 символами. Проверьте текст перед сохранением.':'Текст извлечён. Проверьте и сохраните документ.';}catch(e){feedback.textContent=e.message;}finally{lock(false);}};
+    panel.querySelector('[data-export]').onclick=()=>{const url=URL.createObjectURL(new Blob([body.value],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='ITCherkessk-knowledge.txt';a.click();URL.revokeObjectURL(url);};
+    versions.onclick=async()=>{if(!current||busy)return;lock(true);try{const {data}=await api('/api/knowledge/'+encodeURIComponent(current.id)+'/versions');history.replaceChildren();for(const version of data){const row=document.createElement('details'), summary=document.createElement('summary'), text=document.createElement('p');summary.textContent=new Date(version.created_at).toLocaleString('ru-RU')+' · '+version.changed_by;text.textContent=version.body;row.append(summary,text);if(canManageSettings){const button=document.createElement('button');button.type='button';button.className='button';button.textContent='Восстановить в редактор';button.onclick=()=>{if(busy)return;if(confirm('Заменить текст редактора этой версией?')){body.value=version.body;updateLength();feedback.textContent='Версия загружена в редактор. Сохраните для применения.';}};row.append(button);}history.append(row);}}catch(e){feedback.textContent=e.message;}finally{lock(false);}};
+    const legacy=panel.querySelector('[data-legacy]');
+    legacy.parentElement.addEventListener('toggle',()=>{if(legacy.parentElement.open&&legacy.querySelector('.placeholder-panel'))renderLegacyKnowledge(legacy).catch(e=>{feedback.textContent=e.message;});});
+}
+
+async function renderLegacyKnowledge(root) {
     root.querySelector('.placeholder-panel').outerHTML = [
         '<article class="panel knowledge-panel">',
         '<form class="draft-form"><h2>Добавить материал</h2>',
@@ -344,6 +374,7 @@ async function renderKnowledge(root) {
         const terms = search.value.toLocaleLowerCase('ru-RU').trim().split(/\s+/).filter(Boolean);
         const state = status.value;
         const matches = documents.filter(item => {
+            if (item.category === 'Основной документ ITCherkessk') return false;
             if (state && item.enabled !== (state === 'enabled')) return false;
             const text = [item.title, item.category, item.body, ...item.tags].join(' ').toLocaleLowerCase('ru-RU');
             return terms.every(term => text.includes(term));
