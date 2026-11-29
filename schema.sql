@@ -41,3 +41,37 @@ CREATE TABLE IF NOT EXISTS ticket_status_history (
     actor_id BIGINT NOT NULL,
     changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+
+-- Instagram administration and Unified Login
+CREATE TABLE IF NOT EXISTS instagram_admin_logins (
+    login_hash TEXT PRIMARY KEY,
+    admin_id BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS instagram_admin_sessions (
+    session_hash TEXT PRIMARY KEY,
+    admin_id BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS instagram_oauth_states (
+    state_hash TEXT PRIMARY KEY,
+    session_hash TEXT NOT NULL REFERENCES instagram_admin_sessions(session_hash) ON DELETE CASCADE,
+    app_id TEXT NOT NULL,
+    config_id TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS instagram_connections (
+    app_id TEXT NOT NULL,
+    config_id TEXT NOT NULL,
+    business_id TEXT NOT NULL,
+    accounts JSONB NOT NULL,
+    token_encrypted BYTEA NOT NULL,
+    expires_at TIMESTAMPTZ,
+    connected_by BIGINT NOT NULL,
+    connected_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (app_id, config_id, business_id)
+);

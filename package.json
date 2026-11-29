@@ -4,9 +4,11 @@
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --input-type=module --check < public/app.js && node --input-type=module --check < public/demo/demo.js"
+    "check": "node --check server.js && node --input-type=module --check < public/app.js && node --input-type=module --check < public/demo/demo.js && node --check telegram-crm.js"
   },
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

@@ -1,0 +1,38 @@
+{
+  "name": "itcherkessk-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Instagram-first CRM for ITCherkessk",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "check": "node --check src/server.js && node --check src/db.js && node --check src/ai-simulation.js && node --check src/direct-ai.js && node --check src/direct-contacts.js && node --check src/automation.js && node --check src/telegram-notifications.js && node --check src/knowledge-import.js && node --check src/instagram.js && node --check src/storage.js && node --check src/security.js && node --check public/app.js && node --check public/login.js && node --check src/telegram-crm.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": "24.x"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1179.0",
+    "@aws-sdk/s3-request-presigner": "^3.1179.0",
+    "connect-pg-simple": "^10.0.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-async-errors": "^3.1.1",
+    "express-rate-limit": "^7.5.0",
+    "express-session": "^1.18.1",
+    "helmet": "^8.0.0",
+    "multer": "^2.5.0",
+    "otpauth": "^9.6.0",
+    "pdfjs-dist": "6.5.438",
+    "pg": "^8.13.1",
+    "qrcode": "^1.5.4",
+    "saxes": "6.0.0",
+    "socket.io": "^4.8.1",
+    "yauzl": "3.4.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.1"
+  }
+}

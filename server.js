@@ -2,6 +2,8 @@ require('dotenv').config();
 const express = require('express');
 const { Telegraf, Markup } = require('telegraf');
 const { Pool } = require('pg');
+const { registerInstagram } = require('./instagram');
+const crmBridge = require('./telegram-crm');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -46,6 +48,9 @@ const allowedMedia = ['text', 'photo', 'video', 'document', 'voice', 'audio', 'v
 const updates = ['message', 'callback_query'];
 let httpServer;
 let ready = false;
+let crmTimer;
+const runCrmOutbox = crmBridge.createOutboxWorker({pool,bot,groupId:GROUP_ID,withClientLock,logError});
+function wakeManager() { crmBridge.wakeService(process.env.CRM_MANAGER_URL); }
 
 function logError(operation, error) {
     console.error(operation, error.response?.description || error.message);
@@ -196,6 +201,7 @@ async function createTicket(db, user, service, project) {
             topic, row.card_message_id, row.id
         ]);
         await db.query('COMMIT');
+        wakeManager();
         return row;
     } catch (error) {
         const rolledBack = await db.query('ROLLBACK').then(() => true, () => false);
@@ -209,8 +215,9 @@ async function createTicket(db, user, service, project) {
 async function deliverWelcome(db, user, row) {
     if (!row.greeted_at) {
         try {
-            await bot.telegram.sendMessage(user.id,
+            const welcome = await bot.telegram.sendMessage(user.id,
                 `Здравствуйте, ${user.first_name || row.name}! 👋\n\nСпасибо за интерес к нашим услугам.\n\nПока разработчик подключается к диалогу, можете познакомиться с презентацией или сразу рассказать о своём проекте.`);
+            await crmBridge.recordMessage(db,row.id,welcome,{origin:'bot',direction:'outbound',privateId:welcome.message_id});
         } catch (error) {
             if ([400, 403].includes(error.response?.error_code) &&
                 /chat not found|bot was blocked|can't initiate|can not initiate|forbidden/i.test(error.response.description)) {
@@ -224,7 +231,8 @@ async function deliverWelcome(db, user, row) {
     const video = mediaFile(serviceById.get(row.service)?.video);
     if (video && !row.promo_sent_at) {
         try {
-            await bot.telegram.sendVideo(user.id, { source: video }, { supports_streaming: true });
+            const promo = await bot.telegram.sendVideo(user.id, { source: video }, { supports_streaming: true });
+            await crmBridge.recordMessage(db,row.id,promo,{origin:'bot',direction:'outbound',privateId:promo.message_id});
             await db.query('UPDATE tickets SET promo_sent_at=now() WHERE id=$1', [row.id]);
         } catch (error) {
             logError('Проморолик', error);
@@ -252,7 +260,9 @@ async function contact(user, service, project, resumeOnly = false) {
                 await db.query('UPDATE tickets SET card_message_id=$1 WHERE id=$2', [cardId, row.id]);
             }
         }
-        return { id: row.id, notified: await deliverWelcome(db, user, row) };
+        const notified = await deliverWelcome(db,user,row);
+        wakeManager();
+        return {id:row.id,notified};
     });
 }
 
@@ -302,12 +312,15 @@ if (useWebhook) {
         handleWebhook(req, res, next).catch(next);
     });
 }
-app.use(express.static(publicDir));
+
 
 bot.use(async (ctx, next) => {
     ctx.telegram.webhookReply = false;
     await next();
 });
+registerInstagram(app, bot, pool, admins, webAppUrl.origin);
+app.use(express.static(publicDir));
+
 bot.start(async ctx => {
     if (ctx.chat.type !== 'private') return;
     if (ctx.startPayload === 'contact' && await contact(ctx.from, 'general', null, true)) return;
@@ -381,7 +394,11 @@ bot.action(/^(work|close):(\d{1,18})$/, async ctx => {
             } catch (error) {
                 logError('Обновление карточки', error);
             }
-            await bot.telegram.sendMessage(row.telegram_id, text).catch(e => logError('Уведомление клиента', e));
+            try {
+                const sent = await bot.telegram.sendMessage(row.telegram_id, text);
+                await crmBridge.recordMessage(db,row.id,sent,{origin:'bot',direction:'outbound',privateId:sent.message_id});
+            } catch (e) { logError('Уведомление клиента',e); }
+            wakeManager();
             if (!work) {
                 try {
                     await bot.telegram.closeForumTopic(GROUP_ID, Number(row.thread_id));
@@ -409,7 +426,12 @@ async function relay(db, ctx, row, fromClient) {
         `SELECT ${source} AS original, ${target} AS copy FROM ticket_messages
            WHERE ticket_id=$1 AND ${source} IN ($2,$3)`, [row.id, message.message_id, replyId]
     );
-    if (rows.some(pair => Number(pair.original) === message.message_id)) return;
+    const duplicate = rows.find(pair => Number(pair.original) === message.message_id);
+    if (duplicate) {
+        await crmBridge.recordMessage(db,row.id,message,{origin:fromClient?'client':'group',direction:fromClient?'inbound':'outbound',privateId:fromClient?message.message_id:duplicate.copy,groupId:fromClient?duplicate.copy:message.message_id});
+        return;
+    }
+    if (fromClient) await crmBridge.recordMessage(db,row.id,message,{origin:'client',direction:'inbound',privateId:message.message_id});
     const reply = rows.find(pair => Number(pair.original) === replyId);
     const extra = {
         ...(fromClient ? { message_thread_id: Number(row.thread_id) } : {}),
@@ -422,6 +444,8 @@ async function relay(db, ctx, row, fromClient) {
         'INSERT INTO ticket_messages(ticket_id, private_message_id, group_message_id) VALUES($1,$2,$3)',
         [row.id, fromClient ? message.message_id : copy.message_id, fromClient ? copy.message_id : message.message_id]
     );
+    await crmBridge.recordMessage(db,row.id,message,{origin:fromClient?'client':'group',direction:fromClient?'inbound':'outbound',privateId:fromClient?message.message_id:copy.message_id,groupId:fromClient?copy.message_id:message.message_id});
+    wakeManager();
 }
 
 async function reopenTicket(db, row) {
@@ -458,13 +482,17 @@ bot.on('message', async ctx => {
         if (fromClient) {
             await withClientLock(ctx.from.id, async db => {
                 let row = await latestTicket(db, ctx.from.id);
-                if (!row) return ctx.reply('Откройте возможности или свяжитесь с разработчиком.', privateMenu());
+                if (!row) row = await createTicket(db,ctx.from,'general',null);
                 const previous = await db.query(
                     `SELECT 1 FROM ticket_messages JOIN tickets ON tickets.id=ticket_messages.ticket_id
                      WHERE telegram_id=$1 AND private_message_id=$2 LIMIT 1`,
                     [ctx.from.id, message.message_id]
                 );
-                if (previous.rowCount) return;
+                if (previous.rowCount) {
+                    const {rows:[saved]} = await db.query('SELECT m.ticket_id,m.group_message_id FROM ticket_messages m JOIN tickets t ON t.id=m.ticket_id WHERE t.telegram_id=$1 AND m.private_message_id=$2 ORDER BY m.ticket_id DESC LIMIT 1',[ctx.from.id,message.message_id]);
+                    if (saved) await crmBridge.recordMessage(db,saved.ticket_id,message,{origin:'client',direction:'inbound',privateId:message.message_id,groupId:saved.group_message_id});
+                    return;
+                }
                 if (row.status === 'closed') row = await reopenTicket(db, row);
                 await relay(db, ctx, row, true);
             });
@@ -490,6 +518,7 @@ pool.on('error', error => logError('PostgreSQL', error));
 
 async function main() {
     await pool.query(schema);
+    await pool.query(crmBridge.schema);
     await pool.query('UPDATE tickets SET greeted_at=created_at WHERE card_message_id IS NULL AND greeted_at IS NULL AND thread_id IS NOT NULL');
     bot.botInfo = await bot.telegram.getMe();
     httpServer = app.listen(Number(PORT), '0.0.0.0', () => console.log('HTTP port', PORT));
@@ -499,7 +528,11 @@ async function main() {
             allowed_updates: updates
         });
         ready = true;
+        crmTimer = setInterval(runCrmOutbox, 3000);
+        crmTimer.unref();
     } else {
+        crmTimer = setInterval(()=>{if(ready)runCrmOutbox();},3000);
+        crmTimer.unref();
         await bot.launch({ allowedUpdates: updates }, () => { ready = true; });
     }
 }
@@ -511,6 +544,7 @@ main().catch(error => {
 for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
         ready = false;
+        clearInterval(crmTimer);
         if (!useWebhook) {
             try { bot.stop(signal); } catch { /* Polling has not started. */ }
         }
