@@ -1571,7 +1571,7 @@ async function renderTelegram(root) {
     clearInterval(telegramRefreshTimer);
     root.innerHTML = `<div class="page-heading"><div><p class="eyebrow">ОСНОВНОЙ КАНАЛ</p><h1>Telegram</h1><p class="muted">Диалоги бота, общая CRM и черновики ответов ИИ.</p></div><button class="button" data-tg-refresh>Обновить</button></div>
       <div class="messenger telegram-messenger"><aside class="panel thread-list"><div class="inline-form"><input data-tg-search type="search" placeholder="Поиск клиента или заявки" aria-label="Поиск Telegram"><select data-tg-filter aria-label="Статус заявки"><option value="">Все</option><option value="new">Новые</option><option value="working">В работе</option><option value="closed">Закрытые</option></select></div><p class="muted" data-tg-list-status></p><div data-tg-list></div></aside>
-      <article class="panel chat-panel"><h2 data-tg-title>Выберите диалог</h2><p class="muted" data-tg-info></p><div data-tg-project></div><div class="chat-messages" data-tg-chat></div><div data-tg-outbox></div><form class="draft-form hidden" data-tg-compose><label>Ответ клиенту<textarea name="text" rows="3" maxlength="4000" placeholder="Введите сообщение" required></textarea></label><div class="inline-form"><button type="button" class="button" data-tg-draft>✧ Черновик ИИ</button><button type="submit" class="button primary">Отправить через бота</button></div></form><p class="muted" role="status" data-tg-state></p><small class="muted">Отображаются последние 200 сохранённых сообщений. Текст старых сообщений, для которых бот сохранял только ID, недоступен. Вложения пока показаны как сведения о файле.</small></article></div>`;
+      <article class="panel chat-panel"><h2 data-tg-title>Выберите диалог</h2><p class="muted" data-tg-info></p><div data-tg-project></div><div class="inline-form hidden" data-tg-ai-tools><label>Режим ИИ<select data-tg-ai-mode><option value="off">Выключен</option><option value="auto">Автоматический</option></select></label><small class="muted" data-tg-ai-status></small></div><div class="chat-messages" data-tg-chat></div><div data-tg-outbox></div><form class="draft-form hidden" data-tg-compose><label>Ответ клиенту<textarea name="text" rows="3" maxlength="4000" placeholder="Введите сообщение" required></textarea></label><div class="inline-form"><button type="button" class="button" data-tg-draft>✧ Черновик ИИ</button><button type="submit" class="button primary">Отправить через бота</button></div></form><p class="muted" role="status" data-tg-state></p><small class="muted">Отображаются последние 200 сохранённых сообщений. Текст старых сообщений, для которых бот сохранял только ID, недоступен. Вложения пока показаны как сведения о файле.</small></article></div>`;
     const panel=root.querySelector('.telegram-messenger'),el=name=>root.querySelector('[data-tg-'+name+']');
     const list=el('list'),search=el('search'),filter=el('filter'),chat=el('chat'),form=el('compose'),state=el('state'),draft=el('draft'),submit=form.querySelector('[type=submit]');
     const labels={new:'Новая',working:'В работе',closed:'Закрыта'};
@@ -1581,6 +1581,8 @@ async function renderTelegram(root) {
     let rows=[],selected=null,loading=false,selectionVersion=0,sendBusy=false,draftBusy=false,lastHtml='',pendingKey=null,pendingBody=null,pendingTicket=null;
     const active=()=>panel.isConnected&&selectedView==='telegram';
     draft.hidden=!canUseAi;
+    let aiBusy=false;
+    const aiMode=el('ai-mode');
     function drawList() {
         const q=search.value.trim().toLocaleLowerCase();
         list.innerHTML=rows.filter(t=>(!filter.value||t.status===filter.value)&&(!q||[t.name,t.username,t.id,t.telegram_id,t.preview].some(x=>String(x??'').toLocaleLowerCase().includes(q))))
@@ -1600,6 +1602,10 @@ async function renderTelegram(root) {
         if(html!==lastHtml){const bottom=chat.scrollHeight-chat.scrollTop-chat.clientHeight<80||!lastHtml;chat.innerHTML=html;lastHtml=html;if(bottom)chat.scrollTop=chat.scrollHeight;}
         el('outbox').innerHTML=result.outbox.map(x=>`<div class="client-row"><small>${esc(queueLabels[x.state]||x.state)} · ${esc(date(x.updated_at))}</small><span>${esc(x.body)}</span>${x.last_error?`<small>${esc(x.last_error)}</small>`:''}</div>`).join('');
         const closed=t.status==='closed';form.classList.toggle('hidden',closed);submit.disabled=closed||sendBusy;draft.disabled=closed||draftBusy;
+        el('ai-tools').classList.toggle('hidden',closed||!canUseAi);
+        if(!aiBusy)aiMode.value=result.ai?.enabled?'auto':'off';
+        aiMode.disabled=closed||aiBusy;
+        el('ai-status').textContent=result.ai?.reason||'';
         if(closed)state.textContent='Заявка закрыта в Telegram. Ответить можно после нового обращения клиента.';
     }
     async function refresh() {
@@ -1617,6 +1623,15 @@ async function renderTelegram(root) {
         const button=event.target.closest('[data-tg-ticket]');if(!button||sendBusy||draftBusy)return;
         if(selected!==button.dataset.tgTicket){if(form.elements.text.value.trim()&&!confirm('Перейти в другой диалог? Несохранённый текст будет очищен.'))return;selected=button.dataset.tgTicket;selectionVersion++;form.reset();form.classList.add('hidden');pendingKey=null;lastHtml='';chat.innerHTML='';state.textContent='';drawList();}
         try{await loadChat();}catch(e){if(active())state.textContent=e.message;}
+    };
+    aiMode.onchange=async()=>{
+        if(!selected||aiBusy)return;
+        const id=selected,enabled=aiMode.value==='auto';
+        if(enabled&&!confirm('Разрешить ИИ автоматически отправлять ответы в этом диалоге и передавать текст переписки настроенному ИИ-провайдеру?')){aiMode.value='off';return;}
+        aiBusy=true;aiMode.disabled=true;
+        try{await api('/api/telegram/threads/'+encodeURIComponent(id)+'/ai',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});}
+        catch(e){if(active()&&selected===id)state.textContent=e.message;}
+        finally{aiBusy=false;if(active()&&selected===id){aiMode.disabled=false;await loadChat().catch(e=>{state.textContent=e.message;});}}
     };
     search.oninput=filter.onchange=drawList;
     root.querySelector('[data-tg-refresh]').onclick=refresh;
