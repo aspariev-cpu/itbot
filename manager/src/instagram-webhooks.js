@@ -3,6 +3,7 @@ const fields = ['comments','live_comments','mentions','message_edit','message_re
     'messaging_handover','messaging_postbacks','messaging_referral','messaging_seen','standby','story_insights'];
 const supported = new Set(fields);
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
+const asList = value => Array.isArray(value) ? value : [];
 
 function validSignature(raw,signature,secret) {
     if (!Buffer.isBuffer(raw) || !secret || !/^sha256=[a-f0-9]{64}$/i.test(signature || '')) return false;
@@ -21,6 +22,30 @@ function classify(event) {
     return null;
 }
 
+function visitEvents(entries, visit) {
+    const field = (entry, change) => {
+        if (!supported.has(change.field)) return;
+        for (const value of (Array.isArray(change.value) ? change.value : [change.value]).filter(object)) {
+            visit(entry, change.field, value);
+        }
+    };
+    for (const entry of asList(entries).filter(object)) {
+        field(entry, entry);
+        for (const change of asList(entry.changes).filter(object)) field(entry, change);
+        for (const value of asList(entry.messaging).filter(object)) {
+            const type = classify(value);
+            if (type) visit(entry, type, value);
+        }
+        for (const value of asList(entry.standby).filter(object)) visit(entry, 'standby', value);
+    }
+}
+
+function eventTypes(entries) {
+    const seen = new Set();
+    visitEvents(entries, (_entry, type) => seen.add(type));
+    return fields.filter(type => seen.has(type));
+}
+
 function canonical(value) {
     if (Array.isArray(value)) return value.map(canonical);
     if (!object(value)) return value;
@@ -31,7 +56,6 @@ function normalizeEntries(entries,accountId,pageId) {
     const events = new Map();
     if (!Array.isArray(entries) || !accountId) return [];
     const owner = new Set([accountId,pageId].filter(Boolean));
-    const asList = value => Array.isArray(value) ? value : [];
     const messagingField = new Set(fields.filter(type => !['comments','live_comments','mentions','story_insights'].includes(type)));
     const add = (entry,type,value) => {
         if (!supported.has(type) || !object(value)) return;
@@ -53,12 +77,8 @@ function normalizeEntries(entries,accountId,pageId) {
         events.set(key,{ key,type,value,messageId,sender,recipient,time,
             ownSender:owner.has(sender),ownRecipient:owner.has(recipient) });
     };
-    for (const entry of entries.filter(object)) {
-        for (const change of asList(entry.changes).filter(object)) add(entry,change.field,change.value);
-        for (const value of asList(entry.messaging).filter(object)) add(entry,classify(value),value);
-        for (const value of asList(entry.standby).filter(object)) add(entry,'standby',value);
-    }
+    visitEvents(entries, add);
     return [...events.values()];
 }
 
-module.exports = { fields,validSignature,normalizeEntries };
+module.exports = { fields,validSignature,eventTypes,normalizeEntries };

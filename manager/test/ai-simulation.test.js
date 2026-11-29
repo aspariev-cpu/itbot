@@ -251,6 +251,80 @@ test('authenticated simulation uses the selected provider, shares AI limits and 
         assert.equal(publishAttempts, 1);
     });
 
+    await t.test('webhook logs report parse, signature, scope and worker outcomes without private data', async t => {
+        const entries = [];
+        t.mock.method(console, 'info', line => entries.push(JSON.parse(line)));
+        const safeLogs = id => entries.filter(entry => entry.requestId === id);
+        const endpoint = base + '/webhooks/instagram';
+        const signed = (body, secret = values.META_APP_SECRET) =>
+            'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
+        const delivery = async (body, { signature, contentType = 'application/json', contentEncoding } = {}) => {
+            const response = await nativeFetch(endpoint, { method: 'POST', body, headers: {
+                'Content-Type': contentType, ...(signature ? { 'X-Hub-Signature-256': signature } : {}),
+                ...(contentEncoding ? { 'Content-Encoding': contentEncoding } : {})
+            } });
+            await response.text();
+            const id = response.headers.get('x-webhook-request-id');
+            assert.match(id, /^[0-9a-f-]{36}$/);
+            return { status: response.status, id };
+        };
+        const ownId = values.INSTAGRAM_ACCOUNT_ID;
+        const identifier = 'marker-not-for-logs';
+        const callback = (account, isSelf) => JSON.stringify({
+            object: 'instagram',
+            entry: [{ id: account, field: 'messages', value: [{
+                sender: { id: '9988776655' }, recipient: { id: account }, timestamp: Date.now(),
+                message: { mid: identifier, is_self: isSelf, text: 'unlogged fixture text' }
+            }] }]
+        });
+        const body = callback(ownId, true);
+        const invalidJson = '{';
+        const foreign = callback('0', false);
+        const wrongObject = JSON.stringify({object: 'page', entry: []});
+        for (const fixture of [
+            [body, {}, 401, 'missing', 'rejected'],
+            [body, { signature: signed(body, 'wrong') }, 401, 'invalid', 'rejected'],
+            [invalidJson, { signature: signed(invalidJson) }, 400, 'valid', 'invalid_json'],
+            [body, { contentType: 'text/plain', signature: signed(body) }, 415, 'not_checked', 'unsupported_content_type'],
+            [body, { contentEncoding: 'gzip', signature: signed(body) }, 415, 'not_checked', 'unsupported_content_encoding'],
+            ['z'.repeat(1024 * 1024 + 1), {}, 413, 'not_checked', 'body_too_large'],
+            [wrongObject, { signature: signed(wrongObject) }, 200, 'valid', 'ignored_object_or_empty']
+        ]) {
+            const [raw, options, expectedStatus, signatureStatus, outcome] = fixture;
+            const { status, id } = await delivery(raw, options);
+            assert.equal(status, expectedStatus);
+            const logs = safeLogs(id);
+            assert.deepEqual(logs.map(log => log.phase), ['received', 'http_result']);
+            assert.equal(logs[1].status, expectedStatus);
+            assert.equal(logs[1].signature, signatureStatus);
+            assert.equal(logs[1].outcome, outcome);
+        }
+
+        const sample = await delivery(foreign, { signature: signed(foreign) });
+        const probe = await delivery(body, { signature: signed(body) });
+        const replay = await delivery(body, { signature: signed(body) });
+        for (let i = 0; i < 4; i++) await runOneJob();
+        assert.equal(sample.status, 200);
+        assert.equal(probe.status, 200);
+        assert.equal(replay.status, 200);
+        const sampleLogs = safeLogs(sample.id);
+        assert.deepEqual(sampleLogs[1].types, ['messages']);
+        assert.equal(sampleLogs[2].outcome, 'ignored_scope_or_type');
+        const probeLogs = safeLogs(probe.id);
+        assert.equal(probeLogs[1].outcome, 'queued');
+        assert.equal(probeLogs[2].outcome, 'processed');
+        assert.equal(probeLogs[2].selfTests, 1);
+        assert.equal(probeLogs[2].eventId, probeLogs[1].eventId);
+        assert.equal(safeLogs(replay.id)[1].outcome, 'duplicate_delivery');
+        assert.equal((await pg.query("SELECT state FROM webhook_events WHERE id=$1", [probeLogs[2].eventId])).rows[0].state, 'done');
+        assert.equal((await pg.query("SELECT count(*)::int AS count FROM messages WHERE ig_message_id=$1", [identifier])).rows[0].count, 0);
+        assert.equal((await pg.query("SELECT count(*)::int AS count FROM clients WHERE instagram_scoped_id='9988776655'")).rows[0].count, 0);
+        const output = JSON.stringify(entries);
+        for (const secret of [values.META_APP_SECRET, identifier, '9988776655', 'unlogged fixture text', signed(body)]) {
+            assert.ok(!output.includes(secret), 'webhook logs must exclude private input');
+        }
+    });
+
     await t.test('Direct approval uses Groq, previous turns, knowledge and automation without sending', async () => {
         process.env.AI_DAILY_REQUEST_LIMIT = '5';
         await pg.query("INSERT INTO app_settings(key,value) VALUES('direct_ai',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",

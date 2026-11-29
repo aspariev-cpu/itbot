@@ -64,8 +64,6 @@ const sessionMiddleware = session({
 for (const page of ['privacy', 'terms', 'data-deletion']) {
     app.get('/' + page, (_req, res) => res.sendFile(path.join(__dirname, '../views/legal', page + '.html')));
 }
-app.use(sessionMiddleware);
-io.engine.use(sessionMiddleware);
 app.get('/webhooks/instagram', (req, res) => {
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
@@ -73,33 +71,91 @@ app.get('/webhooks/instagram', (req, res) => {
     if (mode === 'subscribe' && process.env.META_WEBHOOK_VERIFY_TOKEN && token === process.env.META_WEBHOOK_VERIFY_TOKEN && typeof challenge === 'string') return res.status(200).type('text/plain').send(challenge);
     return res.sendStatus(403);
 });
-app.post('/webhooks/instagram', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res) => {
+const readInstagramWebhook = express.raw({ type: 'application/json', limit: '1mb', inflate: false });
+function logInstagramWebhook(phase, details) {
+    console.info(JSON.stringify({ component: 'instagram_webhook', phase, ...details }));
+}
+
+app.post('/webhooks/instagram', (req, res, next) => {
+    const requestId = crypto.randomUUID();
+    const delivery = { requestId, signature: 'not_checked', outcome: 'received', types: [] };
+    res.locals.instagramWebhook = delivery;
+    res.set('X-Webhook-Request-Id', requestId);
+    logInstagramWebhook('received', { requestId });
+    res.once('finish', () => logInstagramWebhook('http_result', { ...delivery, status: res.statusCode }));
+    res.once('close', () => {
+        if (!res.writableFinished) logInstagramWebhook('http_result', { ...delivery, outcome: 'connection_closed', status: null });
+    });
+    if (req.is('application/json') === false) {
+        delivery.outcome = 'unsupported_content_type';
+        return res.sendStatus(415);
+    }
+    readInstagramWebhook(req, res, error => {
+        if (!error) return next();
+        const status = [400, 413, 415].includes(error.status) ? error.status : 500;
+        delivery.outcome = status === 413 ? 'body_too_large' : status === 415 ? 'unsupported_content_encoding' : 'body_read_failed';
+        if (!res.destroyed) res.sendStatus(status);
+    });
+}, async (req, res) => {
+    const delivery = res.locals.instagramWebhook;
     const secret = process.env.META_APP_SECRET;
     const signature = req.get('X-Hub-Signature-256') || '';
-    if (!secret || !/^sha256=[a-f0-9]{64}$/i.test(signature)) return res.sendStatus(401);
-    if (!Buffer.isBuffer(req.body) || !req.body.length) return res.sendStatus(400);
-    if (!instagramWebhooks.validSignature(req.body,signature,secret)) return res.sendStatus(401);
-    let payload;
-    try { payload = JSON.parse(req.body.toString('utf8')); } catch { return res.sendStatus(400); }
-    const envelopes = Array.isArray(payload) ? payload : [payload];
-    if (!envelopes.length || envelopes.some(item => !item || typeof item !== 'object' || !Array.isArray(item.entry))) {
+    if (!secret) {
+        delivery.signature = 'secret_not_configured';
+        delivery.outcome = 'rejected';
+        return res.sendStatus(503);
+    }
+    if (!/^sha256=[a-f0-9]{64}$/i.test(signature)) {
+        delivery.signature = signature ? 'malformed' : 'missing';
+        delivery.outcome = 'rejected';
+        return res.sendStatus(401);
+    }
+    if (!Buffer.isBuffer(req.body) || !req.body.length) {
+        delivery.outcome = 'empty_body';
         return res.sendStatus(400);
     }
+    if (!instagramWebhooks.validSignature(req.body, signature, secret)) {
+        delivery.signature = 'invalid';
+        delivery.outcome = 'rejected';
+        return res.sendStatus(401);
+    }
+    delivery.signature = 'valid';
+    let payload;
+    try { payload = JSON.parse(req.body.toString('utf8')); }
+    catch { delivery.outcome = 'invalid_json'; return res.sendStatus(400); }
+    const envelopes = Array.isArray(payload) ? payload : [payload];
+    if (!envelopes.length || envelopes.some(item => !item || typeof item !== 'object' || !Array.isArray(item.entry))) {
+        delivery.outcome = 'invalid_envelope';
+        return res.sendStatus(400);
+    }
+    delivery.types = instagramWebhooks.eventTypes(envelopes.flatMap(item => item.entry));
     const entries = envelopes.filter(item => item.object === 'instagram').flatMap(item => item.entry);
-    if (!entries.length) return res.sendStatus(200);
+    if (!entries.length) {
+        delivery.outcome = 'ignored_object_or_empty';
+        return res.sendStatus(200);
+    }
     const eventKey = crypto.createHash('sha256').update(req.body).digest('hex');
     try {
-        await directTransaction(pool, async db => {
+        const eventId = await directTransaction(pool, async db => {
             const { rows: [saved] } = await db.query(
                 'INSERT INTO webhook_events(event_key,payload) VALUES($1,$2) ON CONFLICT(event_key) DO NOTHING RETURNING id',
-                [eventKey,JSON.stringify(payload)]);
-            if (saved) await db.query("INSERT INTO job_queue(kind,payload) VALUES('instagram_webhook',$1)",
-                [JSON.stringify({ eventId: saved.id, entry: entries })]);
+                [eventKey, JSON.stringify(payload)]);
+            if (!saved) return null;
+            await db.query("INSERT INTO job_queue(kind,payload) VALUES('instagram_webhook',$1)",
+                [JSON.stringify({ eventId: saved.id, requestId: delivery.requestId, entry: entries })]);
+            return saved.id;
         });
+        delivery.outcome = eventId ? 'queued' : 'duplicate_delivery';
+        if (eventId) delivery.eventId = eventId;
         io.to('admins').emit('instagram:event', { receivedAt: new Date().toISOString() });
         return res.sendStatus(200);
-    } catch { return res.sendStatus(503); }
+    } catch {
+        delivery.outcome = 'database_error';
+        return res.sendStatus(503);
+    }
 });
+app.use(sessionMiddleware);
+io.engine.use(sessionMiddleware);
 app.use('/api/knowledge', express.json({ limit: '384kb' }));
 app.use('/api/requests', express.json({ limit: '256kb' }));
 app.use(express.json({ limit: '64kb' }));
@@ -1679,7 +1735,14 @@ async function runOneJob(){
                 .catch(() => console.error('Queue heartbeat failed'));
         }, 30000);
         heartbeat.unref();
-        if(job.kind==='instagram_webhook'){await processInstagramEvent(job.payload);await pool.query("UPDATE webhook_events SET state='done',processed_at=now() WHERE id=$1",[job.payload.eventId]);await pool.query("UPDATE job_queue SET state='done',updated_at=now() WHERE id=$1",[job.id]);}
+        if (job.kind === 'instagram_webhook') {
+            const result = await processInstagramEvent(job.payload);
+            await directTransaction(pool, async db => {
+                await db.query("UPDATE webhook_events SET state='done',processed_at=now() WHERE id=$1", [job.payload.eventId]);
+                await db.query("UPDATE job_queue SET state='done',updated_at=now() WHERE id=$1", [job.id]);
+            });
+            logInstagramWebhookJob(job, result.normalized ? 'processed' : 'ignored_scope_or_type', result);
+        }
         else if (job.kind === 'direct_ai') {
             await directAi.process(job.payload.inboundId);
             await pool.query("UPDATE job_queue SET state='done',updated_at=now() WHERE id=$1", [job.id]);
@@ -1785,7 +1848,7 @@ async function runOneJob(){
             io.to('admins').emit('content:changed',{id:item.id});
         }else{await pool.query("UPDATE job_queue SET state='failed',last_error='Unknown job type',updated_at=now() WHERE id=$1",[job.id]);}
     }catch(error){
-        console.error('Background job failed');
+        if (activeJob?.kind !== 'instagram_webhook') console.error('Background job failed');
         try {
             if (!activeJob) return;
             const retryable = error instanceof TypeError || error.name === 'TimeoutError' || error.transient === true ||
@@ -1795,6 +1858,7 @@ async function runOneJob(){
                 const delay = Math.min(600, 15 * 2 ** (activeJob.attempts - 1));
                 await pool.query("UPDATE job_queue SET state='queued',run_at=now()+make_interval(secs=>$2::int),last_error='Temporary service error; retry scheduled',updated_at=now() WHERE id=$1",
                     [activeJob.id, delay]);
+                if (activeJob.kind === 'instagram_webhook') logInstagramWebhookJob(activeJob, 'retry_scheduled');
                 return;
             }
             if (activeJob.kind === 'publish_content') {
@@ -1806,17 +1870,35 @@ async function runOneJob(){
                 await pool.query("UPDATE webhook_events SET state='failed' WHERE id=$1", [activeJob.payload.eventId]);
             }
             await pool.query("UPDATE job_queue SET state='failed',last_error='Job failed',updated_at=now() WHERE id=$1", [activeJob.id]);
-        } catch { console.error('Could not persist job outcome'); }
+            if (activeJob.kind === 'instagram_webhook') logInstagramWebhookJob(activeJob, 'processing_failed');
+        } catch {
+            if (activeJob?.kind === 'instagram_webhook') logInstagramWebhookJob(activeJob, 'outcome_write_failed');
+            else console.error('Could not persist job outcome');
+        }
 
     }finally{
         if (heartbeat) clearInterval(heartbeat);
         workerBusy=false;
     }
 }
+function logInstagramWebhookJob(job, outcome, result = {}) {
+    const { requestId, eventId, entry } = job.payload;
+    logInstagramWebhook('worker_result', {
+        requestId: /^[0-9a-f-]{36}$/i.test(requestId || '') ? requestId : undefined,
+        eventId: /^\d+$/.test(String(eventId || '')) ? eventId : undefined,
+        attempt: job.attempts,
+        types: instagramWebhooks.eventTypes(entry),
+        outcome,
+        ...result
+    });
+}
+
 async function processInstagramEvent(payload) {
     const account = process.env.INSTAGRAM_ACCOUNT_ID;
     const page = process.env.INSTAGRAM_PAGE_ID;
     const events = instagramWebhooks.normalizeEntries(payload.entry,account,page);
+    let recorded = 0;
+    let selfTests = 0;
     for (const event of events) {
         const { type,value,sender,recipient,messageId,time } = event;
         if (type === 'messages' && messageId && !value.message?.is_deleted && !value.message?.is_echo &&
@@ -1830,18 +1912,19 @@ async function processInstagramEvent(payload) {
                 attachments:Array.isArray(value.message?.attachments) ? value.message.attachments : []
             });
         }
-        await directTransaction(pool, async db => {
+        const inserted = await directTransaction(pool, async db => {
             const { rows } = await db.query(
                 'INSERT INTO instagram_webhook_receipts(event_key,kind,target_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING event_key',
                 [event.key,type,messageId || String(value.comment_id || value.id || '').slice(0,512) || null]);
-            if (!rows.length) return;
+            if (!rows.length) return false;
+            if (type === 'messages' && value.message?.is_self === true) return true;
             if (type === 'comments' || type === 'live_comments') {
                 await persistInstagramComment(db,event,account);
             } else if (type === 'message_edit' || (type === 'messages' && value.message?.is_deleted)) {
                 const edit = value.message_edit || value.edit || value.message || value;
-                if (!messageId || !sender || !time) return;
+                if (!messageId || !sender || !time) return true;
                 const deleted = type === 'messages';
-                if (!deleted && typeof edit.text !== 'string') return;
+                if (!deleted && typeof edit.text !== 'string') return true;
                 await db.query(
                     "UPDATE messages SET text=CASE WHEN $2::boolean THEN NULL ELSE $3 END, " +
                     "raw=raw||jsonb_build_object('meta_mutation_at',$4::text,'meta_deleted',$2::boolean) " +
@@ -1865,9 +1948,15 @@ async function processInstagramEvent(payload) {
                     if (client) await directAi.takeOver(db,client.id);
                 }
             }
+            return true;
         });
+        if (inserted) {
+            recorded++;
+            if (type === 'messages' && value.message?.is_self === true) selfTests++;
+        }
     }
     if (events.length) io.to('admins').emit('instagram:event', { receivedAt:new Date().toISOString() });
+    return { normalized: events.length, recorded, duplicates: events.length - recorded, selfTests };
 }
 
 async function persistInstagramComment(db, event, account) {
