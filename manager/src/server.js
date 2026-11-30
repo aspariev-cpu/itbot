@@ -1732,9 +1732,9 @@ async function main() {
         enabled: () => process.env.AI_AUTO_REPLY_ENABLED === 'true',
         onUpdate: () => io.to('admins').emit('instagram:event', { receivedAt: new Date().toISOString() }) });
     const runDirectPoll = () => pollDirect().catch(() => console.error('Instagram Direct polling failed'));
-    // const directTimer = setInterval(runDirectPoll, 30000);
-// directTimer.unref();
-// void runDirectPoll();
+    const directTimer = setInterval(runDirectPoll, 30000);
+directTimer.unref();
+void runDirectPoll();
     const syncTelegram = () => syncTelegramCrm().catch(() => console.error('Telegram CRM sync failed'));
     const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact});
     const processTelegramAi = () => runTelegramAuto().catch(() => console.error('Telegram AI processing failed'));
