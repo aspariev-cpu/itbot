@@ -21,7 +21,8 @@ const webAppUrl = new URL(WEBAPP_URL);
 if (webAppUrl.protocol !== 'https:') throw new Error('WEBAPP_URL должен начинаться с https://');
 
 const brand = 'IT Черкесск';
-const pool = new Pool({
+const embedded = process.env.ITCHERKESSK_UNIFIED === 'true';
+const pool = embedded ? require('./manager/src/db').pool : new Pool({
     connectionString: crmBridge.botDatabaseUrl(DATABASE_URL),
     application_name: 'itcherkessk-telegram',
     connectionTimeoutMillis: 5000,
@@ -50,14 +51,23 @@ const updates = ['message', 'callback_query'];
 let httpServer;
 let ready = false;
 let crmTimer;
-const runCrmOutbox = crmBridge.createOutboxWorker({pool,bot,groupId:GROUP_ID,withClientLock,logError});
+let outboxRun;
+const processCrmOutbox = crmBridge.createOutboxWorker({pool,bot,groupId:GROUP_ID,withClientLock,logError});
+function runCrmOutbox() {
+    if (!ready || outboxRun) return;
+    outboxRun = processCrmOutbox().finally(() => { outboxRun = undefined; });
+}
 function startCrmOutbox() {
     ready = true;
     void runCrmOutbox();
     crmTimer = setInterval(runCrmOutbox, 1500);
     crmTimer.unref();
 }
-function wakeManager() { crmBridge.wakeService(process.env.CRM_MANAGER_URL); }
+let notifyManager;
+function wakeManager() {
+    if (embedded) notifyManager?.();
+    else crmBridge.wakeService(process.env.CRM_MANAGER_URL);
+}
 
 function logError(operation, error) {
     console.error(operation, error.response?.description || error.message);
@@ -530,12 +540,13 @@ bot.on('message', async ctx => {
 bot.catch(error => logError('Telegram', error));
 pool.on('error', error => logError('PostgreSQL', error));
 
-async function main() {
+async function startTelegram({ listen = true, onInbound } = {}) {
+    notifyManager = onInbound;
     await pool.query(schema);
     await pool.query(crmBridge.schema);
     await pool.query('UPDATE tickets SET greeted_at=created_at WHERE card_message_id IS NULL AND greeted_at IS NULL AND thread_id IS NOT NULL');
     bot.botInfo = await bot.telegram.getMe();
-    httpServer = app.listen(Number(PORT), '0.0.0.0', () => console.log('HTTP port', PORT));
+    if (listen) httpServer = app.listen(Number(PORT), '0.0.0.0', () => console.log('HTTP port', PORT));
     if (useWebhook) {
         await bot.telegram.setWebhook(new URL(webhookPath, webAppUrl).href, {
             secret_token: webhookSecret,
@@ -547,20 +558,28 @@ async function main() {
     }
 }
 
-main().catch(error => {
+async function stopTelegram() {
+    ready = false;
+    clearInterval(crmTimer);
+    if (!useWebhook) {
+        try { bot.stop('shutdown'); } catch { /* Polling has not started. */ }
+    }
+    await outboxRun;
+}
+
+if (require.main === module) {
+  startTelegram().catch(error => {
     logError('Запуск', error);
     process.exit(1);
-});
-for (const signal of ['SIGINT', 'SIGTERM']) {
+  });
+  for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
-        ready = false;
-        clearInterval(crmTimer);
-        if (!useWebhook) {
-            try { bot.stop(signal); } catch { /* Polling has not started. */ }
-        }
-        const shutdown = () => pool.end().finally(() => process.exit(0));
+        const stopping = stopTelegram();
+        const shutdown = () => stopping.then(() => pool.end()).finally(() => process.exit(0));
         if (httpServer) httpServer.close(shutdown);
         else shutdown();
     });
+  }
 }
+module.exports = { app, startTelegram, stopTelegram, wakeOutbox: () => { if (ready) void runCrmOutbox(); } };
 

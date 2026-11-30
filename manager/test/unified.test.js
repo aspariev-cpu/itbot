@@ -1,0 +1,181 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { fork } = require('node:child_process');
+const { createServer } = require('node:http');
+const { createHmac } = require('node:crypto');
+const { join } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+
+async function listen(server) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return server.address().port;
+}
+
+test('unified launcher serves both apps, preserves sessions and streams a large upload', { timeout: 35000 }, async t => {
+    const appOrigin = 'https://unified.test';
+    const probe = createServer();
+    const port = await listen(probe);
+    await new Promise(resolve => probe.close(resolve));
+
+    let uploadedBytes = 0;
+    const storage = createServer(async (req, res) => {
+        assert.equal(req.method, 'PUT');
+        for await (const chunk of req) uploadedBytes += chunk.length;
+        res.writeHead(200, { ETag: '"fixture"' }).end();
+    });
+    const storagePort = await listen(storage);
+    t.after(() => storage.close());
+    const owner = { login: 'test-owner', password: 'synthetic-password' };
+    const fixtures = {
+        NODE_ENV: 'test', PORT: String(port), WEBAPP_URL: appOrigin, APP_URL: appOrigin, GROUP_ID: '-100123',
+        ADMIN_IDS: '123', BOT_TOKEN: '123:synthetic', DATABASE_URL: 'postgresql://unused.invalid/combined',
+        SESSION_SECRET: 'synthetic-session-secret-over-32-bytes',
+        DATA_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString('base64'),
+        INIT_ADMIN_LOGIN: owner.login, INIT_ADMIN_PASSWORD: owner.password,
+        META_WEBHOOK_VERIFY_TOKEN: 'synthetic-verifier', META_APP_SECRET: 'synthetic-signing-secret',
+        INSTAGRAM_ACCOUNT_ID: '99', AI_AUTO_REPLY_ENABLED: 'false',
+        STORAGE_ENDPOINT: 'http://127.0.0.1:' + storagePort, STORAGE_BUCKET: 'test-bucket',
+        STORAGE_ACCESS_KEY: 'synthetic-key', STORAGE_SECRET_KEY: 'synthetic-secret', STORAGE_REGION: 'us-east-1'
+    };
+
+    const child = fork(join(__dirname, '../../unified.js'), [], {
+        execArgv: ['--require', join(__dirname, '../test-support/unified-preload.cjs')],
+        env: { ...process.env, ...fixtures }, silent: true
+    });
+    let logs = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { logs = (logs + chunk).slice(-4096); });
+    const calls = [];
+    child.on('message', message => calls.push(message));
+    const exited = once(child, 'exit');
+    t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited; });
+
+    const base = 'http://127.0.0.1:' + port;
+    const get = (path, options) => fetch(base + path, { redirect: 'manual', signal: AbortSignal.timeout(10000), ...options });
+    let healthy;
+    for (let attempt = 0; attempt < 100; attempt++) {
+        healthy = await get('/health').catch(() => undefined);
+        if (healthy?.ok || child.exitCode !== null) break;
+        await healthy?.body?.cancel();
+        await delay(100);
+    }
+    assert.ok(healthy?.ok, logs);
+    assert.deepEqual(await healthy.json(), { ok: true });
+    assert.deepEqual(calls.filter(call => call.method === 'setWebhook'), [
+        { method: 'setWebhook', webhookUrl: appOrigin + '/telegram/webhook' }
+    ]);
+    assert.equal((await get('/')).status, 200);
+    assert.equal((await get('/demo/')).status, 200);
+    assert.equal((await get('/api/config')).status, 200);
+    const telegramHeaders = { 'content-type': 'application/json' };
+    const webhookBody = JSON.stringify({ update_id: 1 });
+    assert.equal((await get('/telegram/webhook', { method: 'POST', headers: telegramHeaders, body: webhookBody })).status, 404);
+    telegramHeaders['x-telegram-bot-api-secret-token'] = createHmac('sha256', fixtures.BOT_TOKEN)
+        .update('it-cherkessk:webhook').digest('hex');
+    assert.equal((await get('/telegram/webhook', { method: 'POST', headers: telegramHeaders, body: webhookBody })).status, 200);
+    const data = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)),
+        user: JSON.stringify({ id: 501, first_name: 'Fixture' }) });
+    const check = [...data].map(([key, value]) => key + '=' + value).join('\n');
+    const initKey = createHmac('sha256', 'WebAppData').update(fixtures.BOT_TOKEN).digest();
+    data.set('hash', createHmac('sha256', initKey).update(check).digest('hex'));
+    const ticketRequest = JSON.stringify({ initData: data.toString(), service: 'general' });
+    const submitTicket = () => get('/api/tickets', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: ticketRequest });
+    const ticket = await submitTicket();
+    assert.equal(ticket.status, 200, logs);
+    const repeatedTicket = await submitTicket();
+    assert.equal(repeatedTicket.status, 200, logs);
+    assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 1);
+    assert.equal((await get('/auth/instagram/callback')).headers.get('location'), '/admin/login');
+    assert.equal((await get('/manager')).headers.get('location'), '/manager/');
+    assert.equal((await get('/manager/')).headers.get('location'), '/manager/login');
+    assert.match(await (await get('/manager/login')).text(), /src="\.\/login\.js"/);
+    assert.equal((await get('/manager/api/session')).status, 401);
+    assert.equal((await get('/manager/styles.css')).status, 200);
+    for (const path of ['/privacy', '/terms', '/data-deletion', '/legal.css']) {
+        const response = await get(path);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('set-cookie'), null);
+        await response.body.cancel();
+    }
+    const metaPath = '/webhooks/instagram';
+    const challenge = await get(metaPath + '?hub.mode=subscribe&hub.verify_token=synthetic-verifier&hub.challenge=12345');
+    assert.equal(await challenge.text(), '12345');
+    const payload = JSON.stringify({ object: 'instagram', entry: [{ id: '99', changes: [{ field: 'story_insights', value: { id: '11' } }] }] });
+    const webhook = { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload };
+    assert.equal((await get(metaPath, webhook)).status, 401);
+    webhook.headers['x-hub-signature-256'] = 'sha256=' + createHmac('sha256', fixtures.META_APP_SECRET).update(payload).digest('hex');
+    assert.equal((await get(metaPath, webhook)).status, 200);
+    assert.equal((await get(metaPath, webhook)).status, 200);
+    for (let attempt = 0; attempt < 20 && !logs.includes('duplicate_delivery'); attempt++) await delay(25);
+    assert.match(logs, /duplicate_delivery/);
+
+    const credentials = await get('/manager/api/login', {
+        method: 'POST', headers: { origin: appOrigin, 'content-type': 'application/json' }, body: JSON.stringify(owner)
+    });
+    assert.equal(credentials.status, 200);
+    const cookieHeader = credentials.headers.get('set-cookie');
+    assert.match(cookieHeader, /Path=\/manager;/);
+    const headers = { origin: appOrigin, cookie: cookieHeader.split(';')[0] };
+    const dashboard = await (await get('/manager/', { headers })).text();
+    assert.match(dashboard, /src="\.\/app\.js"/);
+    assert.equal((await get('/manager/socket.io/socket.io.js')).status, 200);
+    const socketEndpoint = '/manager/socket.io/?EIO=4&transport=polling';
+    async function socketCheck(requestHeaders, expected) {
+        const handshake = await (await get(socketEndpoint, { headers: requestHeaders })).text();
+        assert.equal(handshake[0], '0');
+        const url = socketEndpoint + '&sid=' + JSON.parse(handshake.slice(1)).sid;
+        const packet = await get(url, { method: 'POST', headers: {...requestHeaders, 'content-type': 'text/plain'}, body: '40' });
+        assert.equal(await packet.text(), 'ok');
+        assert.match(await (await get(url, { headers: requestHeaders })).text(), expected);
+    }
+    await socketCheck({ origin: appOrigin }, /^44/);
+    await socketCheck(headers, /^40/);
+
+    async function memory() {
+        const response = await get('/manager/api/system/status', { headers });
+        const { runtime } = await response.json();
+        assert.ok(runtime.timers >= 4);
+        return runtime.memoryBytes.rss;
+    }
+    const idleRss = await memory();
+    const limit = 512 * 1024 * 1024;
+    assert.ok(idleRss < limit);
+    let sampledPeak = idleRss;
+    async function upload(mime, name, magic, size) {
+        const boundary = 'fixtureboundary';
+        const start = Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="' + name +
+            '"\r\nContent-Type: ' + mime + '\r\n\r\n');
+        const end = Buffer.from('\r\n--' + boundary + '--\r\n');
+        async function* body() {
+            yield start;
+            yield magic;
+            const chunk = Buffer.alloc(256 * 1024, 17);
+            for (let remain = size - magic.length; remain > 0; remain -= chunk.length) {
+                yield chunk.subarray(0, Math.min(remain, chunk.length));
+            }
+            yield end;
+        }
+        let completed = false;
+        const sending = get('/manager/api/media/upload', { method: 'POST', duplex: 'half',
+            headers: { ...headers, 'content-type': 'multipart/form-data; boundary=' + boundary,
+                'content-length': String(start.length + size + end.length) }, body: body() })
+            .finally(() => { completed = true; });
+        void sending.catch(() => {});
+        while (!completed) {
+            sampledPeak = Math.max(sampledPeak, await memory());
+            await delay(25);
+        }
+        const response = await sending;
+        assert.equal(response.status, 201, (await response.text()) + logs);
+    }
+    await upload('image/jpeg', 'example.jpg', Buffer.from([255, 216, 255, 224]), 1024);
+    await upload('video/mp4', 'example.mp4', Buffer.from('0000ftypisom0000'), 96 * 1024 * 1024);
+    assert.equal(uploadedBytes, 1024 + 96 * 1024 * 1024);
+    assert.ok(sampledPeak < limit, 'Sampled peak RSS exceeds 512 MiB');
+    t.diagnostic('Unified process including embedded test DB: RSS idle ' +
+        Math.round(idleRss / 1048576) + ' MiB, sampled upload peak ' + Math.round(sampledPeak / 1048576) + ' MiB');
+    child.send('shutdown');
+    assert.deepEqual(await exited, [0, null]);
+});

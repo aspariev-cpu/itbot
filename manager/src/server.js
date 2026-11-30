@@ -3,6 +3,9 @@ require('express-async-errors');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { createReadStream, mkdtempSync, rmSync } = require('node:fs');
+const { unlink } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
 const express = require('express');
 const session = require('express-session');
 const PgSession = require('connect-pg-simple')(session);
@@ -41,7 +44,11 @@ if (process.env.INIT_ADMIN_PASSWORD.length < 12) throw new Error('INIT_ADMIN_PAS
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { serveClient: true, cors: { origin: false } });
+const embedded = process.env.ITCHERKESSK_UNIFIED === 'true';
+const managerPath = embedded ? '/manager' : '';
+const io = new Server({ serveClient: true, cors: { origin: false }, path: managerPath + '/socket.io' });
+let wakeTelegram = () => {};
+let runtimeDiagnostics = () => undefined;
 const production = process.env.NODE_ENV === 'production';
 function appOrigin() {
     let url;
@@ -61,7 +68,7 @@ const sessionMiddleware = session({
     resave: false,
     saveUninitialized: false,
     store: new PgSession({ pool, createTableIfMissing: true, tableName: 'web_sessions' }),
-    cookie: { httpOnly: true, secure: production, sameSite: 'lax', maxAge: 8 * 60 * 60 * 1000 }
+    cookie: { path: managerPath || '/', httpOnly: true, secure: production, sameSite: 'lax', maxAge: 8 * 60 * 60 * 1000 }
 });
 for (const page of ['privacy', 'terms', 'data-deletion']) {
     app.get('/' + page, (_req, res) => res.sendFile(path.join(__dirname, '../views/legal', page + '.html')));
@@ -156,20 +163,63 @@ app.post('/webhooks/instagram', (req, res, next) => {
         return res.sendStatus(503);
     }
 });
+function attachSockets(httpServer) {
+    io.attach(httpServer);
+    io.engine.use(sessionMiddleware);
+}
+if (!embedded) attachSockets(server);
 app.use(sessionMiddleware);
-io.engine.use(sessionMiddleware);
+
 app.use('/api/knowledge', express.json({ limit: '384kb' }));
 app.use('/api/requests', express.json({ limit: '256kb' }));
 app.use('/api/ai/simulate', express.json({ limit: '128kb' }));
 app.use(express.json({ limit: '64kb' }));
 
 const loginLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false });
-const mediaUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024, files: 1 }, fileFilter: (_req,file,cb) => cb(null,['image/jpeg','image/png','video/mp4'].includes(file.mimetype)) });
-const documentUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1 }, fileFilter: (_req,file,cb) => cb(null,['application/pdf','text/plain','application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(file.mimetype)) });
+let uploadDirectory;
+function temporaryUploadDirectory(_req, _file, callback) {
+    try {
+        if (!uploadDirectory) uploadDirectory = mkdtempSync(path.join(tmpdir(), 'itcherkessk-upload-'));
+        callback(null, uploadDirectory);
+    } catch (error) { callback(error); }
+}
+process.once('exit', () => {
+    if (uploadDirectory) try { rmSync(uploadDirectory, { recursive: true, force: true }); } catch { /* OS cleanup on restart. */ }
+});
+const diskStorage = multer.diskStorage({ destination: temporaryUploadDirectory });
+const mediaUpload = multer({ storage: diskStorage, limits: { fileSize: 100 * 1024 * 1024, files: 1 }, fileFilter: (_req,file,cb) => cb(null,['image/jpeg','image/png','video/mp4'].includes(file.mimetype)) });
+const documentUpload = multer({ storage: diskStorage, limits: { fileSize: 25 * 1024 * 1024, files: 1 }, fileFilter: (_req,file,cb) => cb(null,['application/pdf','text/plain','application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(file.mimetype)) });
 const knowledgeUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 2, parts: 4, fieldSize: 1024 }
 }).single('file');
+function limitUploads(limit, handler) {
+    let active = 0;
+    return async (req, res) => {
+        if (active >= limit) return res.status(429).set('Retry-After', '5').json({ error: 'Дождитесь окончания другой загрузки.' });
+        active++;
+        try { await handler(req, res); }
+        finally {
+            if (req.file?.path) await unlink(req.file.path).catch(() => console.warn('Temporary upload cleanup failed'));
+            active--;
+        }
+    };
+}
+function receiveUpload(middleware, req, res) {
+    return new Promise((resolve, reject) => middleware(req, res, error => error ? reject(error) : resolve()));
+}
+function withFile(middleware, handler) {
+    return limitUploads(2, async (req, res) => {
+        try { await receiveUpload(middleware, req, res); }
+        catch (error) {
+            if (error instanceof multer.MulterError) {
+                return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: 'Файл превышает лимит или не был принят.' });
+            }
+            throw error;
+        }
+        await handler(req, res);
+    });
+}
 const hashPassword = (password, salt) => crypto.scryptSync(password, salt, 64);
 const adminSalt = crypto.createHash('sha256').update(`${process.env.SESSION_SECRET}:${process.env.INIT_ADMIN_LOGIN}`).digest();
 const adminHash = hashPassword(process.env.INIT_ADMIN_PASSWORD, adminSalt);
@@ -178,7 +228,7 @@ function validTotp(secret,token){if(typeof token!=='string'||!/^\d{6}$/.test(tok
 function requireAuth(req, res, next) {
     if (['owner','admin','manager','content','analyst'].includes(req.session?.user?.role)) return next();
     if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Требуется вход.' });
-    return res.redirect('/login');
+    return res.redirect(managerPath + '/login');
 }
 const roleAccess = {
     owner: new Set(['read','crm','messaging','moderate','publish','settings','staff','ai']),
@@ -233,7 +283,7 @@ app.post('/api/login', loginLimit, async (req, res, next) => {
         req.session.save(error2 => error2 ? next(error2) : res.json({ ok: true }));
     });
 });
-app.post('/api/logout', requireAuth, requireSameOrigin, (req, res, next) => req.session.destroy(error => error ? next(error) : res.clearCookie('itcherkessk_manager').json({ ok: true })));
+app.post('/api/logout', requireAuth, requireSameOrigin, (req, res, next) => req.session.destroy(error => error ? next(error) : res.clearCookie('itcherkessk_manager', { path: managerPath || '/' }).json({ ok: true })));
 app.get('/api/session', requireAuth, (req, res) => res.json({ user: req.session.user }));
 app.get('/api/security/totp',requireAuth,requireRole('settings'),async(req,res)=>{let enabled=false;if(req.session.user.role==='owner'){const {rowCount}=await pool.query("SELECT 1 FROM app_settings WHERE key='owner_totp_secret'");enabled=Boolean(rowCount)}else{const {rows:[r]}=await pool.query('SELECT totp_secret_enc FROM employees WHERE login=$1',[req.session.user.login]);enabled=Boolean(r?.totp_secret_enc)}res.json({enabled})});
 app.post('/api/security/totp/setup',requireAuth,requireRole('settings'),requireSameOrigin,async(req,res)=>{const secret=new OTPAuth.Secret({size:20});const totp=new OTPAuth.TOTP({issuer:'ITCHerkessk Manager',label:req.session.user.login,algorithm:'SHA1',digits:6,period:30,secret});totpEnrollments.set(req.sessionID,{secret:secret.base32,expires:Date.now()+5*60*1000});const qr=await QRCode.toDataURL(totp.toString());res.json({qr,expiresIn:300})});
@@ -483,8 +533,11 @@ async function manualDirect(req, res, attachment) {
     } else if (!text || text.length > 1000 || text.includes('\0')) {
         return res.status(400).json({ error:'Введите текст длиной до 1000 символов.' });
     }
-    const fingerprint = crypto.createHash('sha256').update(recipientId + '\0' + (mime || 'text') + '\0')
-        .update(attachment ? req.file.buffer : text).digest('hex');
+    const fingerprint = crypto.createHash('sha256').update(recipientId + '\0' + (mime || 'text') + '\0');
+    if (attachment) {
+        for await (const chunk of createReadStream(req.file.path)) fingerprint.update(chunk);
+    } else fingerprint.update(text);
+    const digest = fingerprint.digest('hex');
     let ownsReservation = false;
     let attempted = false;
     try {
@@ -497,9 +550,9 @@ async function manualDirect(req, res, attachment) {
             }
             const { rows:[previous] } = await db.query(
                 "SELECT * FROM instagram_send_attempts WHERE request_id=$1 OR (fingerprint=$2 AND state IN ('reserved','uncertain')) " +
-                'ORDER BY (request_id=$1) DESC LIMIT 1', [requestId,fingerprint]);
+                'ORDER BY (request_id=$1) DESC LIMIT 1', [requestId,digest]);
             if (previous) {
-                if (previous.fingerprint !== fingerprint) return { error:'Идентификатор попытки уже использован.',status:409 };
+                if (previous.fingerprint !== digest) return { error:'Идентификатор попытки уже использован.',status:409 };
                 if (previous.state === 'sent') return { receipt:previous.message_id };
                 if (previous.state === 'rejected') return { error:'Meta отклонила предыдущую попытку. Начните новую после исправления.',status:409 };
                 return { error:'Результат предыдущей отправки неизвестен. Проверьте переписку в Instagram.',status:409,uncertain:true };
@@ -510,7 +563,7 @@ async function manualDirect(req, res, attachment) {
             if (!inReplyWindow(inbound?.sent_at)) return { error:'Нет подтверждённого входящего сообщения в 24-часовом окне Meta.',status:403 };
             const { rows } = await db.query(
                 "INSERT INTO instagram_send_attempts(request_id,fingerprint,state) VALUES($1,$2,'reserved') ON CONFLICT DO NOTHING RETURNING request_id",
-                [requestId,fingerprint]);
+                [requestId,digest]);
             if (!rows.length) return { error:'Такая отправка уже выполняется.',status:409,uncertain:true };
             await directAi.takeOver(db,thread.client_id);
             return { threadId:thread.id };
@@ -556,9 +609,8 @@ async function manualDirect(req, res, attachment) {
     }
 }
 app.post('/api/instagram/messages', requireAuth, requireRole('messaging'), requireSameOrigin, (req,res) => manualDirect(req,res,false));
-app.post('/api/instagram/messages/attachment', requireAuth, requireRole('messaging'), requireSameOrigin, mediaUpload.single('file'),
-    (req,res) => manualDirect(req,res,true));
-
+app.post('/api/instagram/messages/attachment', requireAuth, requireRole('messaging'), requireSameOrigin,
+    withFile(mediaUpload.single('file'), (req,res) => manualDirect(req,res,true)));
 
 app.get('/api/instagram/media/:id/comments', requireAuth, requireRole('moderate'), async (req, res) => {
     try { res.json(await instagram.comments(req.params.id, { after: typeof req.query.after === 'string' ? req.query.after : undefined, limit: req.query.limit })); }
@@ -602,7 +654,7 @@ app.post('/api/media/upload',
     requireAuth,
     requireRole('publish'),
     requireSameOrigin,
-    async (req, res) => {
+    limitUploads(2, async (req, res) => {
 
         const required = [
             'STORAGE_ENDPOINT',
@@ -688,7 +740,7 @@ app.post('/api/media/upload',
             ...rows[0],
             url: uploaded.url
         });
-    }
+    })
 );
 app.get('/api/media', requireAuth, requireRole('publish'), async (_req,res)=>{const {rows}=await pool.query('SELECT id,object_key,original_name,mime_type,size_bytes,created_at FROM media_assets ORDER BY created_at DESC LIMIT 200');const data=await Promise.all(rows.map(async x=>({...x,url:await storage.accessUrl(x.object_key)})));res.json({data})});
 app.delete('/api/media/:id', requireAuth, requireRole('publish'), requireSameOrigin, async (req,res)=>{const {rows}=await pool.query('SELECT object_key FROM media_assets WHERE id=$1',[req.params.id]);if(!rows[0])return res.sendStatus(404);const used=await pool.query('SELECT 1 FROM content_items WHERE media_keys ? $1 LIMIT 1',[rows[0].object_key]);if(used.rowCount)return res.status(409).json({error:'Файл используется черновиком или публикацией.'});await storage.remove(rows[0].object_key);await pool.query('DELETE FROM media_assets WHERE id=$1',[req.params.id]);res.json({ok:true})});
@@ -855,7 +907,7 @@ app.get('/api/clients/:id/reminders',requireAuth,requireRole('crm'),async(req,re
 app.post('/api/clients/:id/reminders',requireAuth,requireRole('crm'),requireSameOrigin,async(req,res)=>{const title=typeof req.body?.title==='string'?req.body.title.trim():'';const date=new Date(req.body?.dueAt);if(!title||title.length>240||!Number.isFinite(date.getTime())||date<=new Date())return res.status(400).json({error:'Укажите текст напоминания и будущую дату.'});const {rows}=await pool.query('INSERT INTO client_reminders(client_id,title,due_at,created_by) VALUES($1,$2,$3,$4) RETURNING *',[req.params.id,title,date,req.session.user.login]);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'crm.reminder.created',$2)",[req.session.user.login,String(rows[0].id)]);res.status(201).json(rows[0])});
 app.patch('/api/clients/:clientId/reminders/:id',requireAuth,requireRole('crm'),requireSameOrigin,async(req,res)=>{if(typeof req.body?.completed!=='boolean')return res.status(400).json({error:'Укажите статус напоминания.'});const {rows}=await pool.query('UPDATE client_reminders SET completed_at=CASE WHEN $3 THEN now() ELSE NULL END WHERE id=$1 AND client_id=$2 RETURNING *',[req.params.id,req.params.clientId,req.body.completed]);if(!rows[0])return res.sendStatus(404);res.json(rows[0])});
 app.get('/api/clients/:id/documents',requireAuth,requireRole('crm'),async(req,res)=>{const {rows}=await pool.query('SELECT id,object_key,original_name,mime_type,size_bytes,created_at FROM client_documents WHERE client_id=$1 ORDER BY created_at DESC',[req.params.id]);const data=await Promise.all(rows.map(async x=>({...x,url:await storage.accessUrl(x.object_key)})));res.json({data})});
-app.post('/api/clients/:id/documents',requireAuth,requireRole('crm'),requireSameOrigin,documentUpload.single('file'),async(req,res)=>{if(!req.file)return res.status(400).json({error:'Выберите PDF, TXT или DOCX до 25 МБ.'});const uploaded=await storage.uploadDocument(req.file);const name=String(req.file.originalname||'document').replace(/[\\/\\r\\n\"]/g,'_').slice(0,180);try{const {rows}=await pool.query('INSERT INTO client_documents(client_id,object_key,original_name,mime_type,size_bytes,uploaded_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,original_name,mime_type,size_bytes,created_at',[req.params.id,uploaded.key,name,uploaded.mime,req.file.size,req.session.user.login]);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'crm.document.uploaded',$2)",[req.session.user.login,String(rows[0].id)]);res.status(201).json(rows[0])}catch(error){await storage.remove(uploaded.key).catch(()=>{});throw error}});
+app.post('/api/clients/:id/documents',requireAuth,requireRole('crm'),requireSameOrigin,withFile(documentUpload.single('file'),async(req,res)=>{if(!req.file)return res.status(400).json({error:'Выберите PDF, TXT или DOCX до 25 МБ.'});const uploaded=await storage.uploadDocument(req.file);const name=String(req.file.originalname||'document').replace(/[\\/\\r\\n\"]/g,'_').slice(0,180);try{const {rows}=await pool.query('INSERT INTO client_documents(client_id,object_key,original_name,mime_type,size_bytes,uploaded_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,original_name,mime_type,size_bytes,created_at',[req.params.id,uploaded.key,name,uploaded.mime,req.file.size,req.session.user.login]);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'crm.document.uploaded',$2)",[req.session.user.login,String(rows[0].id)]);res.status(201).json(rows[0])}catch(error){await storage.remove(uploaded.key).catch(()=>{});throw error}}));
 app.delete('/api/clients/:clientId/documents/:id',requireAuth,requireRole('crm'),requireSameOrigin,async(req,res)=>{const {rows}=await pool.query('SELECT object_key FROM client_documents WHERE id=$1 AND client_id=$2',[req.params.id,req.params.clientId]);if(!rows[0])return res.sendStatus(404);await storage.remove(rows[0].object_key);await pool.query('DELETE FROM client_documents WHERE id=$1',[req.params.id]);await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'crm.document.deleted',$2)",[req.session.user.login,String(req.params.id)]);res.json({ok:true})});
 app.get('/api/clients/:id/history',requireAuth,requireRole('crm'),async(req,res)=>{const [conversations,messages]=await Promise.all([pool.query('SELECT id,ig_conversation_id,status,assigned_to,last_message_at,last_message_preview FROM conversations WHERE client_id=$1 ORDER BY last_message_at DESC NULLS LAST',[req.params.id]),pool.query(`SELECT m.id,m.ig_message_id,m.sender_id,m.direction,m.message_type,m.text,m.attachments,m.sent_at,c.ig_conversation_id FROM messages m LEFT JOIN conversations c ON c.id=m.conversation_id WHERE c.client_id=$1 OR m.sender_id=(SELECT instagram_scoped_id FROM clients WHERE id=$1) ORDER BY m.sent_at LIMIT 1000`,[req.params.id])]);const tg=await pool.query("SELECT m.id,'tg:'||m.private_message_id AS ig_message_id,NULL::text AS sender_id,m.direction,m.message_type,m.body AS text,'[]'::jsonb AS attachments,m.sent_at,'tg:'||m.ticket_id AS ig_conversation_id FROM telegram_crm_messages m JOIN requests r ON r.telegram_ticket_id=m.ticket_id WHERE r.client_id=$1 ORDER BY m.id DESC LIMIT 1000",[req.params.id]);res.json({conversations:conversations.rows,messages:[...messages.rows,...tg.rows].sort((a,b)=>new Date(a.sent_at)-new Date(b.sent_at))})});
 app.get('/api/clients/:id/notes',requireAuth,requireRole('crm'),async(req,res)=>{const {rows}=await pool.query('SELECT id,author,body,created_at FROM client_notes WHERE client_id=$1 ORDER BY created_at DESC',[req.params.id]);res.json({data:rows})});
@@ -1258,7 +1310,7 @@ app.put('/api/knowledge/main', requireAuth, requireRole('settings'), requireSame
     res.json({document:result});
 });
 
-app.post('/api/knowledge/import-preview', requireAuth, requireRole('settings'), requireSameOrigin, async (req, res) => {
+app.post('/api/knowledge/import-preview', requireAuth, requireRole('settings'), requireSameOrigin, limitUploads(1, async (req, res) => {
     try {
         await new Promise((resolve, reject) => knowledgeUpload(req, res, error => error ? reject(error) : resolve()));
         const preview = await previewKnowledgeFile(req.file, req.body?.encoding, req.body?.name);
@@ -1273,7 +1325,7 @@ app.post('/api/knowledge/import-preview', requireAuth, requireRole('settings'), 
         }
         throw error;
     }
-});
+}));
 
 app.post('/api/knowledge', requireAuth, requireRole('settings'), requireSameOrigin, async (req, res) => {
     const input = readKnowledgeDocument(req.body);
@@ -1666,6 +1718,7 @@ app.get('/api/system/status', requireAuth, requireRole('settings'), async (_req,
         webhookFailed: webhook?.[0]?.failed ?? null,
         lastProfileSync: sync?.[0]?.last_profile_sync ?? null,
         jobs: jobs?.[0] ?? null, errors: errors ?? [], ai: configured,
+        runtime: embedded ? runtimeDiagnostics() : undefined,
         uptimeSeconds: Math.floor(process.uptime()), checkedAt: new Date().toISOString()
     });
 });
@@ -1761,7 +1814,8 @@ app.post('/api/telegram/threads/:id/reply', requireAuth, requireRole('messaging'
         return job;
     });
     if(!saved)return res.status(409).json({error:'Заявка закрыта или ключ отправки уже использован.'});
-    telegramCrm.wakeBot();
+    if (embedded) wakeTelegram();
+    else telegramCrm.wakeBot();
     res.status(202).json({id:saved.id,state:saved.state});
 });
 app.post('/api/telegram/threads/:id/draft', requireAuth, requireRole('messaging'), requireRole('ai'), requireSameOrigin, async (req,res)=>{
@@ -1778,58 +1832,77 @@ app.post('/api/telegram/threads/:id/draft', requireAuth, requireRole('messaging'
     }
 });
 
-app.use(express.static(path.join(__dirname, '../public'), { index: false, maxAge: production ? '1h' : 0 }));
+app.use('/api', (_req, res) => res.sendStatus(404));
+app.use(express.static(path.join(__dirname, '../public'), { index: false, redirect: false, maxAge: production ? '1h' : 0 }));
 app.get('*', requireAuth, (_req, res) => res.sendFile(path.join(__dirname, '../public/index.html')));
 app.use((error,_req,res,_next)=>{console.error('Unhandled request error');if(res.headersSent)return;res.status(500).json({error:'Внутренняя ошибка. Повторите попытку.'})});
 io.use((socket, next) => canRole(socket.request.session?.user,'read') ? next() : next(new Error('unauthorized')));
 io.on('connection', socket => socket.join('admins'));
 
-async function main() {
+const timers = [];
+const running = new Set();
+let telegramTick = () => {};
+function schedule(task, delay, failure) {
+    let active = false;
+    const tick = () => {
+        if (active) return;
+        active = true;
+        const job = Promise.resolve().then(task).catch(() => console.error(failure));
+        running.add(job);
+        void job.finally(() => { running.delete(job); active = false; });
+    };
+    const timer = setInterval(tick, delay);
+    timers.push(timer);
+    timer.unref();
+    return tick;
+}
+
+async function startManager({ listen = true, onOutbox, diagnostics } = {}) {
+    if (diagnostics) runtimeDiagnostics = diagnostics;
+    wakeTelegram = onOutbox || wakeTelegram;
     const port = Number(process.env.PORT || 3000);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        console.error('Startup failed [port configuration]');
-        process.exitCode = 1;
-        return;
+        throw new Error('Invalid PORT');
     }
     let phase = 'database migration';
     try {
         await migrate();
-        phase = 'HTTP listener';
-        const { once } = require('node:events');
-        const listening = once(server, 'listening');
-        server.listen(port, '0.0.0.0');
-        await listening;
+        if (listen) {
+            phase = 'HTTP listener';
+            const listening = require('node:events').once(server, 'listening');
+            server.listen(port, '0.0.0.0');
+            await listening;
+        }
     } catch (error) {
         const rawCode = error?.code;
         const code = typeof rawCode === 'string' && /^[A-Z0-9_]{2,40}$/.test(rawCode) ? rawCode : 'UNKNOWN';
         const position = typeof error?.position === 'string' && /^\d{1,7}$/.test(error.position)
             ? ' SQL_POSITION=' + error.position : '';
         console.error('Startup failed [' + phase + '] ' + code + position);
-        await pool.end().catch(() => {});
-        process.exitCode = 1;
-        return;
+        throw error;
     }
     console.log('ITCherkessk Manager listening');
-    const timer=setInterval(runOneJob,2000);timer.unref();
+    schedule(runOneJob, 2000, 'Manager queue failed');
     const pollDirect = createDirectPoll({ pool, instagram, directAi, settings: directSettings,
         accountId: () => process.env.INSTAGRAM_ACCOUNT_ID, pageId: () => process.env.INSTAGRAM_PAGE_ID,
         enabled: () => process.env.AI_AUTO_REPLY_ENABLED === 'true',
         onUpdate: () => io.to('admins').emit('instagram:event', { receivedAt: new Date().toISOString() }) });
-    const runDirectPoll = () => pollDirect().catch(() => console.error('Instagram Direct polling failed'));
-    const directTimer = setInterval(runDirectPoll, 30000);
-directTimer.unref();
-void runDirectPoll();
-    const syncTelegram = () => syncTelegramCrm().catch(() => console.error('Telegram CRM sync failed'));
-    const runTelegramAuto=telegramAuto.createTelegramAuto({pool,transaction:action=>directTransaction(pool,action),generate:generateDirectReply,knowledge:findAiKnowledge,redact});
-    const processTelegramAi = () => runTelegramAuto().catch(() => console.error('Telegram AI processing failed'));
-    const telegramTimer = setInterval(syncTelegram, 10000);
-    telegramTimer.unref();
-    const telegramAiTimer = setInterval(processTelegramAi, 2000);
-    telegramAiTimer.unref();
-    void processTelegramAi();
-    void syncTelegram();
-    const retentionTimer=setInterval(()=>pruneRetainedData().catch(()=>console.error('Data retention cleanup failed')),6*60*60*1000);retentionTimer.unref();
-    await pruneRetainedData().catch(()=>console.error('Data retention cleanup failed'));
+    schedule(pollDirect, 30000, 'Instagram Direct polling failed')();
+    schedule(syncTelegramCrm, 10000, 'Telegram CRM sync failed')();
+    const runTelegramAuto = telegramAuto.createTelegramAuto({
+        pool, transaction: action => directTransaction(pool, action), generate: generateDirectReply,
+        knowledge: findAiKnowledge, redact, wake: embedded ? () => wakeTelegram() : telegramCrm.wakeBot
+    });
+    telegramTick = schedule(runTelegramAuto, 2000, 'Telegram AI processing failed');
+    telegramTick();
+    schedule(pruneRetainedData, 6 * 60 * 60 * 1000, 'Data retention cleanup failed')();
+}
+
+async function stopManager() {
+    telegramTick = () => {};
+    for (const timer of timers.splice(0)) clearInterval(timer);
+    if (io.engine) { io.disconnectSockets(true); io.engine.close(); }
+    await Promise.allSettled(running);
 }
 async function pruneRetainedData(){
  const days=Number(process.env.DATA_RETENTION_DAYS);if(!Number.isInteger(days)||days<1||days>3650)return;
@@ -2141,13 +2214,19 @@ async function persistInstagramComment(db, event, account) {
 }
 
 if (require.main === module) {
-    main().catch(() => { console.error('Application startup failed'); process.exit(1); });
+    startManager().catch(() => { console.error('Application startup failed'); process.exit(1); });
     for (const signal of ['SIGINT', 'SIGTERM']) {
-        process.once(signal, () => server.close(() => pool.end().finally(() => process.exit(0))));
+        process.once(signal, () => {
+            const closing = stopManager();
+            server.close(() => closing.then(() => pool.end()).finally(() => process.exit(0)));
+        });
     }
 }
 
-module.exports = { app, runOneJob };
+module.exports = {
+    app, runOneJob, startManager, stopManager, attachSockets,
+    wakeTelegramAi: () => telegramTick(), diagnostics: () => ({ sockets: io.engine?.clientsCount || 0, timers: timers.length, activeJobs: running.size })
+};
 
 
 

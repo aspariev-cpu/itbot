@@ -2,12 +2,15 @@
   "name": "digital-solutions-bot",
   "version": "1.0.0",
   "private": true,
+  "workspaces": ["manager"],
   "scripts": {
-    "start": "node server.js",
-    "check": "node --check server.js && node --input-type=module --check < public/app.js && node --input-type=module --check < public/demo/demo.js && node --check telegram-crm.js"
+    "start": "node unified.js",
+    "start:telegram": "node server.js",
+    "test": "npm test --workspace itcherkessk-manager",
+    "check": "node --check unified.js && node --check server.js && node --input-type=module --check < public/app.js && node --input-type=module --check < public/demo/demo.js && node --check telegram-crm.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": "24.x"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

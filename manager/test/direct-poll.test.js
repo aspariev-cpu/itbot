@@ -14,3 +14,38 @@ test('poll baselines history, ingests a new inbound only once, skips outbound an
  enabled=false; await poll(); enabled=true; now+=30000; data.unshift(make('after','22',now-1000)); await poll(); assert.equal(ingested.length,1);
  } finally {Date.now=realNow;}
 });
+
+test('Meta 403 / code 4 stops the current poll and doubles subsequent delays', async () => {
+    let time = 0;
+    let attempts = 0;
+    let failing = true;
+    const calls = [];
+    const make = id => ({ id, ig_conversation_id: 'thread-' + id, participant: '22', status: 'open' });
+    const poll = createDirectPoll({
+        pool: { query: async () => ({ rows: [make(1), make(2)] }) },
+        instagram: { conversationMessages: async id => {
+            calls.push(id);
+            if (failing) {
+                attempts++;
+                throw Object.assign(new Error('Fixture rate limit'), { httpStatus: 403, metaCode: 4 });
+            }
+            return { data: [] };
+        } },
+        settings: async () => ({ enabled: true }), accountId: () => '11', pageId: () => undefined,
+        enabled: () => true, now: () => time, log: { warn() {}, error() { throw new Error('Unexpected error'); } }
+    });
+    await poll();
+    time = 29999;
+    await poll();
+    assert.equal(attempts, 1);
+    time = 30000;
+    await poll();
+    time = 60000;
+    await poll();
+    assert.equal(attempts, 2);
+    assert.deepEqual(calls, ['thread-1', 'thread-1']);
+    time = 90000;
+    failing = false;
+    await poll();
+    assert.deepEqual(calls.slice(-2), ['thread-1', 'thread-2']);
+});

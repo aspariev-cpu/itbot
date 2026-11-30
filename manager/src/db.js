@@ -1,7 +1,9 @@
 const { Pool } = require('pg');
 
 function databaseUrl() {
-    const value = process.env.DATABASE_URL;
+    const raw = process.env.DATABASE_URL;
+    const value = process.env.ITCHERKESSK_UNIFIED === 'true' && raw
+        ? require('../../telegram-crm').botDatabaseUrl(raw) : raw;
     if (!value) return value;
     if (process.env.NODE_ENV !== 'production' && process.env.DB_SSL !== 'true') return value;
     let url;
@@ -18,6 +20,7 @@ function databaseUrl() {
 const pool = new Pool({
     connectionString: databaseUrl(),
     connectionTimeoutMillis: 8000,
+    max: 10,
     enableChannelBinding: true
 });
 
