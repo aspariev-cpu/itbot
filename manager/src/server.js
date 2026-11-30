@@ -598,14 +598,98 @@ app.get('/api/content/calendar', requireAuth, requireRole('publish'), async (req
         'ORDER BY coalesce(scheduled_at,updated_at),id LIMIT 501', [from, to]);
     res.json({ data: rows.slice(0, 500), truncated: rows.length > 500 });
 });
-app.post('/api/media/upload', requireAuth, requireRole('publish'), requireSameOrigin, mediaUpload.single('file'), async (req,res)=>{
-    if(!req.file)return res.status(400).json({error:'Выберите JPG, PNG или MP4 до 100 МБ.'});
-    const uploaded=await storage.upload(req.file);
-    const filename=String(req.file.originalname||'media').replace(/[\r\n"\\/]/g,'_').slice(0,180);
-    const {rows}=await pool.query('INSERT INTO media_assets(object_key,public_url,original_name,mime_type,size_bytes,created_by) VALUES($1,NULL,$2,$3,$4,$5) RETURNING id,object_key,original_name,mime_type,size_bytes,created_at',[uploaded.key,filename,uploaded.mime,req.file.size,req.session.user.login]);
-    await pool.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,'media.uploaded',$2)",[req.session.user.login,String(rows[0].id)]);
-    res.status(201).json({...rows[0],url:uploaded.url});
-});
+app.post('/api/media/upload',
+    requireAuth,
+    requireRole('publish'),
+    requireSameOrigin,
+    async (req, res) => {
+
+        const required = [
+            'STORAGE_ENDPOINT',
+            'STORAGE_BUCKET',
+            'STORAGE_ACCESS_KEY',
+            'STORAGE_SECRET_KEY'
+        ];
+
+        if (required.some(key => !process.env[key])) {
+            return res.status(503).json({
+                error: 'Хранилище файлов не настроено.'
+            });
+        }
+
+        try {
+            await new Promise((resolve, reject) => {
+                mediaUpload.single('file')(req, res, error => {
+                    error ? reject(error) : resolve();
+                });
+            });
+        } catch (error) {
+            return res.status(
+                error.code === 'LIMIT_FILE_SIZE' ? 413 : 400
+            ).json({
+                error: error.code === 'LIMIT_FILE_SIZE'
+                    ? 'Размер файла превышает 100 МБ.'
+                    : 'Не удалось принять файл.'
+            });
+        }
+
+        if (!req.file || !req.file.size) {
+            return res.status(400).json({
+                error: 'Выберите корректный JPG, PNG или MP4.'
+            });
+        }
+
+        let uploaded;
+
+        try {
+            uploaded = await storage.upload(req.file);
+        } catch (error) {
+            console.error('Media upload failed:', {
+                name: error.name,
+                status: error.status,
+                httpStatus: error.$metadata?.httpStatusCode
+            });
+
+            return res.status(
+                error.status === 415 ? 415 : 502
+            ).json({
+                error: error.status === 415
+                    ? 'Некорректный формат файла.'
+                    : 'Не удалось сохранить файл. Проверьте подключение хранилища.'
+            });
+        }
+
+        const filename = String(
+            req.file.originalname || 'media'
+        ).replace(/[\r\n"\\/]/g, '_').slice(0, 180);
+
+        const { rows } = await pool.query(
+            `INSERT INTO media_assets
+            (object_key, public_url, original_name,
+             mime_type, size_bytes, created_by)
+            VALUES ($1, NULL, $2, $3, $4, $5)
+            RETURNING id, object_key, original_name,
+                      mime_type, size_bytes, created_at`,
+            [
+                uploaded.key,
+                filename,
+                uploaded.mime,
+                req.file.size,
+                req.session.user.login
+            ]
+        );
+
+        await pool.query(
+            "INSERT INTO audit_log(actor,action,subject) VALUES($1,'media.uploaded',$2)",
+            [req.session.user.login, String(rows[0].id)]
+        );
+
+        res.status(201).json({
+            ...rows[0],
+            url: uploaded.url
+        });
+    }
+);
 app.get('/api/media', requireAuth, requireRole('publish'), async (_req,res)=>{const {rows}=await pool.query('SELECT id,object_key,original_name,mime_type,size_bytes,created_at FROM media_assets ORDER BY created_at DESC LIMIT 200');const data=await Promise.all(rows.map(async x=>({...x,url:await storage.accessUrl(x.object_key)})));res.json({data})});
 app.delete('/api/media/:id', requireAuth, requireRole('publish'), requireSameOrigin, async (req,res)=>{const {rows}=await pool.query('SELECT object_key FROM media_assets WHERE id=$1',[req.params.id]);if(!rows[0])return res.sendStatus(404);const used=await pool.query('SELECT 1 FROM content_items WHERE media_keys ? $1 LIMIT 1',[rows[0].object_key]);if(used.rowCount)return res.status(409).json({error:'Файл используется черновиком или публикацией.'});await storage.remove(rows[0].object_key);await pool.query('DELETE FROM media_assets WHERE id=$1',[req.params.id]);res.json({ok:true})});
 app.post('/api/content/drafts', requireAuth, requireRole('publish'), requireSameOrigin, async (req, res) => {
