@@ -1,16 +1,29 @@
-const { PGlite } = require('@electric-sql/pglite');
 const { Pool } = require('pg');
 const { Telegram } = require('telegraf');
 
-const db = new PGlite();
-const query = async (sql, params) => {
-    const result = !params?.length
-        ? (await db.exec(sql)).at(-1) : await db.query(sql, params);
-    return { ...result, rowCount: result.affectedRows || result.rows.length };
-};
+let sequence = 0;
+const pending = new Map();
+function query(sql, params) {
+    return new Promise((resolve, reject) => {
+        const id = ++sequence;
+        pending.set(id, { resolve, reject });
+        process.send({ database: { id, sql, params } });
+    });
+}
+
+process.on('message', message => {
+    if (message === 'shutdown') return process.emit('SIGTERM');
+    const { id, result, failure } = message;
+    const request = pending.get(id);
+    if (!request) return;
+    pending.delete(id);
+    if (failure) request.reject(Object.assign(new Error(failure.message), failure));
+    else request.resolve(result);
+});
+
 Pool.prototype.query = query;
 Pool.prototype.connect = async () => ({ query, release() {} });
-Pool.prototype.end = () => db.close();
+Pool.prototype.end = async () => {};
 
 Telegram.prototype.callApi = async (method, body) => {
     process.send?.({ method, ...(method === 'setWebhook' && { webhookUrl: body.url }) });
@@ -22,6 +35,3 @@ Telegram.prototype.callApi = async (method, body) => {
         default: throw new Error('Unexpected mock Telegram call: ' + method);
     }
 };
-
-
-process.on('message', message => { if (message === 'shutdown') process.emit('SIGTERM'); });

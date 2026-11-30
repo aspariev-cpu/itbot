@@ -10,8 +10,9 @@ function createGateway({ telegram, manager, isReady }) {
     const app = express();
     app.disable('x-powered-by');
     app.use((req, res, next) => {
-        if (req.path !== '/health' && !isReady()) return res.sendStatus(503);
-        next();
+        if (isReady()) return next();
+        if (req.path === '/health') return res.status(503).json({ ok: false });
+        res.sendStatus(503);
     });
     app.get('/manager', (req, res, next) => {
         if (req.path === '/manager') return res.redirect(308, '/manager/');

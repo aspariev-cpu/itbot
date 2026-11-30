@@ -5,6 +5,7 @@ const { fork } = require('node:child_process');
 const { createServer } = require('node:http');
 const { createHmac } = require('node:crypto');
 const { join } = require('node:path');
+const { PGlite } = require('@electric-sql/pglite');
 const { setTimeout: delay } = require('node:timers/promises');
 
 async function listen(server) {
@@ -29,7 +30,7 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
     t.after(() => storage.close());
     const owner = { login: 'test-owner', password: 'synthetic-password' };
     const fixtures = {
-        NODE_ENV: 'test', PORT: String(port), WEBAPP_URL: appOrigin, APP_URL: appOrigin, GROUP_ID: '-100123',
+        NODE_ENV: 'production', PORT: String(port), WEBAPP_URL: appOrigin, APP_URL: appOrigin, GROUP_ID: '-100123',
         ADMIN_IDS: '123', BOT_TOKEN: '123:synthetic', DATABASE_URL: 'postgresql://unused.invalid/combined',
         SESSION_SECRET: 'synthetic-session-secret-over-32-bytes',
         DATA_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString('base64'),
@@ -40,28 +41,50 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
         STORAGE_ACCESS_KEY: 'synthetic-key', STORAGE_SECRET_KEY: 'synthetic-secret', STORAGE_REGION: 'us-east-1'
     };
 
-    const child = fork(join(__dirname, '../../unified.js'), [], {
-        execArgv: ['--require', join(__dirname, '../test-support/unified-preload.cjs')],
-        env: { ...process.env, ...fixtures }, silent: true
-    });
+    // Keep PostgreSQL outside the application process, like the Render/Neon setup.
+    const db = new PGlite();
+    await db.waitReady;
+    t.after(() => db.close());
     let logs = '';
-    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { logs = (logs + chunk).slice(-4096); });
     const calls = [];
-    child.on('message', message => calls.push(message));
-    const exited = once(child, 'exit');
-    t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited; });
+    async function launch() {
+        const child = fork(join(__dirname, '../../unified.js'), [], {
+            execArgv: ['--require', join(__dirname, '../test-support/unified-preload.cjs')],
+            env: { ...process.env, ...fixtures }, serialization: 'advanced', silent: true
+        });
+        for (const stream of [child.stdout, child.stderr]) {
+            stream.on('data', chunk => { logs = (logs + chunk).slice(-4096); });
+        }
+        child.on('message', async message => {
+            if (!message.database) { calls.push(message); return; }
+            const { id, sql, params } = message.database;
+            let reply;
+            try {
+                const result = params?.length ? await db.query(sql, params) : (await db.exec(sql)).at(-1);
+                reply = { id, result: { ...result, rowCount: result.affectedRows || result.rows.length } };
+            } catch (error) { reply = { id, failure: { message: error.message, code: error.code } }; }
+            if (child.connected) child.send(reply);
+        });
+        const exited = once(child, 'exit');
+        t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited; });
+        let healthy;
+        for (let attempt = 0; attempt < 100; attempt++) {
+            healthy = await get('/health').catch(() => undefined);
+            if (healthy?.ok || child.exitCode !== null) break;
+            await healthy?.body?.cancel();
+            await delay(100);
+        }
+        assert.ok(healthy?.ok, logs);
+        assert.deepEqual(await healthy.json(), { ok: true });
+        return async () => {
+            child.send('shutdown');
+            assert.deepEqual(await exited, [0, null]);
+        };
+    }
 
     const base = 'http://127.0.0.1:' + port;
     const get = (path, options) => fetch(base + path, { redirect: 'manual', signal: AbortSignal.timeout(10000), ...options });
-    let healthy;
-    for (let attempt = 0; attempt < 100; attempt++) {
-        healthy = await get('/health').catch(() => undefined);
-        if (healthy?.ok || child.exitCode !== null) break;
-        await healthy?.body?.cancel();
-        await delay(100);
-    }
-    assert.ok(healthy?.ok, logs);
-    assert.deepEqual(await healthy.json(), { ok: true });
+    const stop = await launch();
     assert.deepEqual(calls.filter(call => call.method === 'setWebhook'), [
         { method: 'setWebhook', webhookUrl: appOrigin + '/telegram/webhook' }
     ]);
@@ -112,12 +135,16 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
     assert.match(logs, /duplicate_delivery/);
 
     const credentials = await get('/manager/api/login', {
-        method: 'POST', headers: { origin: appOrigin, 'content-type': 'application/json' }, body: JSON.stringify(owner)
+        method: 'POST', headers: { origin: appOrigin, 'x-forwarded-proto': 'https', 'content-type': 'application/json' }, body: JSON.stringify(owner)
     });
     assert.equal(credentials.status, 200);
     const cookieHeader = credentials.headers.get('set-cookie');
     assert.match(cookieHeader, /Path=\/manager;/);
-    const headers = { origin: appOrigin, cookie: cookieHeader.split(';')[0] };
+    assert.match(cookieHeader, /; Secure;/);
+    const headers = { origin: appOrigin, 'x-forwarded-proto': 'https', cookie: cookieHeader.split(';')[0] };
+    const crossOrigin = await get('/manager/api/logout', { method: 'POST',
+        headers: { ...headers, origin: 'https://other.test' } });
+    assert.equal(crossOrigin.status, 403);
     const dashboard = await (await get('/manager/', { headers })).text();
     assert.match(dashboard, /src="\.\/app\.js"/);
     assert.equal((await get('/manager/socket.io/socket.io.js')).status, 200);
@@ -174,8 +201,18 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
     await upload('video/mp4', 'example.mp4', Buffer.from('0000ftypisom0000'), 96 * 1024 * 1024);
     assert.equal(uploadedBytes, 1024 + 96 * 1024 * 1024);
     assert.ok(sampledPeak < limit, 'Sampled peak RSS exceeds 512 MiB');
-    t.diagnostic('Unified process including embedded test DB: RSS idle ' +
+    t.diagnostic('Unified application process with external test DB: RSS idle ' +
         Math.round(idleRss / 1048576) + ' MiB, sampled upload peak ' + Math.round(sampledPeak / 1048576) + ' MiB');
-    child.send('shutdown');
-    assert.deepEqual(await exited, [0, null]);
+    await stop();
+
+    const sendCount = calls.filter(call => call.method === 'sendMessage').length;
+    const stopAfterRestart = await launch();
+    assert.equal((await get('/manager/api/session', { headers })).status, 200);
+    assert.equal((await submitTicket()).status, 200, logs);
+    assert.equal((await get(metaPath, webhook)).status, 200);
+    assert.equal((await db.query('SELECT count(*)::int AS count FROM webhook_events')).rows[0].count, 1);
+    assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 1);
+    assert.equal(calls.filter(call => call.method === 'sendMessage').length, sendCount);
+    assert.equal(calls.filter(call => call.method === 'setWebhook').length, 2);
+    await stopAfterRestart();
 });
