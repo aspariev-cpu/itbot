@@ -7,7 +7,7 @@
     "start": "node unified.js",
     "start:telegram": "node server.js",
     "test": "npm test --workspace itcherkessk-manager",
-    "check": "node --check unified.js && node --check server.js && node --input-type=module --check < public/app.js && node --input-type=module --check < public/demo/demo.js && node --check telegram-crm.js"
+    "check": "node --check unified.js && node --check server.js && node --input-type=module --check < public/app.js && node --input-type=module --check < public/demo/demo.js && node --check telegram-crm.js && node --check telegram-ai/assistant.js && node --check telegram-ai/context.js && node --check telegram-ai/actions.js && node --check telegram-ai/settings.js && node --check telegram-ai/provider.js"
   },
   "engines": {
     "node": "24.x"

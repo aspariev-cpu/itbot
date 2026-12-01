@@ -1570,12 +1570,13 @@ async function renderCalendar(root) {
 
 
 let telegramRefreshTimer;
+let refreshActiveTelegram;
 async function renderTelegram(root) {
     clearInterval(telegramRefreshTimer);
     root.innerHTML = `<div class="page-heading"><div><p class="eyebrow">ОСНОВНОЙ КАНАЛ</p><h1>Telegram</h1><p class="muted">Диалоги бота, автоответы и черновики ИИ.</p></div><button class="button" data-tg-refresh>Обновить</button></div>
-      <div class="inline-form"><button type="button" class="button" data-tg-channel-toggle hidden></button><small class="muted" data-tg-channel-status role="status"></small></div>
+      <div class="inline-form"><button type="button" class="button" data-tg-channel-toggle hidden></button><small class="muted" data-tg-channel-status role="status"></small></div><p class="muted" data-tg-stats></p>
       <div class="messenger telegram-messenger"><aside class="panel thread-list"><div class="inline-form"><input data-tg-search type="search" placeholder="Поиск клиента или заявки" aria-label="Поиск Telegram"><select data-tg-filter aria-label="Статус заявки"><option value="">Все</option><option value="new">Новые</option><option value="working">В работе</option><option value="closed">Закрытые</option></select></div><p class="muted" data-tg-list-status></p><div data-tg-list></div></aside>
-      <article class="panel chat-panel"><h2 data-tg-title>Выберите диалог</h2><p class="muted" data-tg-info></p><div data-tg-project></div><p class="muted" data-tg-ai-status></p><div class="chat-messages" data-tg-chat></div><div data-tg-outbox></div><form class="draft-form hidden" data-tg-compose><label>Ответ клиенту<textarea name="text" rows="3" maxlength="4000" placeholder="Введите сообщение" required></textarea></label><div class="inline-form"><button type="button" class="button" data-tg-draft>✧ Черновик ИИ</button><button type="submit" class="button primary">Отправить через бота</button></div></form><p class="muted" role="status" data-tg-state></p><small class="muted">Отображаются последние 200 сохранённых сообщений. Текст старых сообщений, для которых бот сохранял только ID, недоступен. Вложения пока показаны как сведения о файле.</small></article></div>`;
+      <article class="panel chat-panel"><h2 data-tg-title>Выберите диалог</h2><p class="muted" data-tg-info></p><div data-tg-project></div><p class="muted" data-tg-ai-status role="status"></p><div class="inline-form"><button type="button" class="button" data-tg-ai-control hidden></button></div><p class="muted" data-tg-ai-summary></p><div class="chat-messages" data-tg-chat></div><div data-tg-outbox></div><form class="draft-form hidden" data-tg-compose><label>Ответ клиенту<textarea name="text" rows="3" maxlength="4000" placeholder="Введите сообщение" required></textarea></label><div class="inline-form"><button type="button" class="button" data-tg-draft>✧ Черновик ИИ</button><button type="submit" class="button primary">Отправить через бота</button></div></form><p class="muted" role="status" data-tg-state></p><small class="muted">Отображаются последние 200 сохранённых сообщений. Текст старых сообщений, для которых бот сохранял только ID, недоступен. Вложения пока показаны как сведения о файле.</small></article></div>`;
     const panel=root.querySelector('.telegram-messenger'),el=name=>root.querySelector('[data-tg-'+name+']');
     const list=el('list'),search=el('search'),filter=el('filter'),chat=el('chat'),form=el('compose'),state=el('state'),draft=el('draft'),submit=form.querySelector('[type=submit]');
     const labels={new:'Новая',working:'В работе',closed:'Закрыта'};
@@ -1586,7 +1587,7 @@ async function renderTelegram(root) {
     const active=()=>panel.isConnected&&selectedView==='telegram';
     draft.hidden=!canUseAi;
     const channelToggle=el('channel-toggle');
-    let channelEnabled=false, channelBusy=false;
+    let channelEnabled=false, channelBusy=false, unified=false, threadStatus, refreshAgain=false;
     channelToggle.hidden=!canManageSettings;
     channelToggle.disabled=true;
     function showChannel(enabled) {
@@ -1629,20 +1630,55 @@ async function renderTelegram(root) {
         const closed=t.status==='closed';form.classList.toggle('hidden',closed);submit.disabled=closed||sendBusy;draft.disabled=closed||draftBusy;
         el('ai-status').textContent=closed?'':t.status==='working'?'Разработчик взял заявку в работу. ИИ не отвечает автоматически.':
             channelEnabled?'ИИ отвечает, пока заявку не возьмут в работу.':'Автоответы Telegram приостановлены.';
+        const assistant=result.assistant;
+        threadStatus=t.status;
+        const control=el('ai-control');
+        control.hidden=!unified||closed;
+        control.textContent=t.status==='working'?'Передать ИИ':'Взять в работу';
+        if (assistant && !closed) {
+            const states={queued:'Собирает сообщения',generating:'Готовит ответ',ready:'Ожидает отправки',sending:'Отправляет',
+                sent:'Ответ подтверждён',cancelled:'Обработка отменена',failed:'Требуется разработчик',unknown:'Доставка требует проверки'};
+            el('ai-status').textContent += ' '+[states[assistant.state],assistant.reason].filter(Boolean).join(' · ');
+        }
+        el('ai-summary').textContent=assistant?.summary?'Сводка требований: '+assistant.summary:'';
         if(closed)state.textContent='Заявка закрыта в Telegram. Ответить можно после нового обращения клиента.';
     }
     async function refresh() {
-        if(loading||!active())return;
+        if(!active())return;
+        if(loading){refreshAgain=true;return;}
         loading=true;
         try {
             const result=await api('/api/telegram/threads');
             if(!active())return;
+            unified=result.embedded===true;
             if(!channelBusy)showChannel(result.automaticAvailable===true);
             rows=result.data||[];el('list-status').textContent=result.ready?`Диалогов: ${rows.length}${rows.length===200?' (последние 200)':''}`:'Telegram ещё не подключён к этой базе.';
             drawList();if(selected)await loadChat();
         } catch(e){if(active())state.textContent=e.message;}
-        finally {loading=false;}
+        finally {
+            loading=false;
+            if(refreshAgain){refreshAgain=false;queueMicrotask(refresh);}
+        }
     }
+    function refreshStats() {
+        if(!active()||!unified)return;
+        void api('/api/telegram/ai/stats').then(({today})=>{
+            if(active()&&today)el('stats').textContent='ИИ сегодня: '+fmt(today.requests)+' запросов · '+fmt(today.tokens)+' токенов · '+fmt(today.errors)+' ошибок';
+        }).catch(()=>{});
+    }
+    const aiControl=el('ai-control');
+    aiControl.onclick=async()=>{
+        if(!selected||aiControl.disabled)return;
+        const action=threadStatus==='working'?'resume':'work';
+        if(action==='resume'&&!confirm('Передать следующие сообщения клиента ИИ?'))return;
+        aiControl.disabled=true;
+        try{
+            await api('/api/telegram/threads/'+encodeURIComponent(selected)+'/ai',{method:'PATCH',
+                headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
+            await refresh();
+        }catch(error){if(active())state.textContent=error.message;}
+        finally{aiControl.disabled=false;}
+    };
     list.onclick=async event=>{
         const button=event.target.closest('[data-tg-ticket]');if(!button||sendBusy||draftBusy)return;
         if(selected!==button.dataset.tgTicket){if(form.elements.text.value.trim()&&!confirm('Перейти в другой диалог? Несохранённый текст будет очищен.'))return;selected=button.dataset.tgTicket;selectionVersion++;form.reset();form.classList.add('hidden');pendingKey=null;lastHtml='';chat.innerHTML='';state.textContent='';drawList();}
@@ -1668,8 +1704,18 @@ async function renderTelegram(root) {
         catch(e){if(active())state.textContent=e.message+' Повтор той же команды использует тот же ключ отправки.';}
         finally{sendBusy=false;if(active()){submit.disabled=false;draft.disabled=false;}}
     };
+    let eventTimer, statsAt=0;
+    refreshActiveTelegram=()=>{
+        if(!active()||eventTimer)return;
+        eventTimer=setTimeout(()=>{
+            eventTimer=undefined;
+            void refresh();
+            if(Date.now()>statsAt){statsAt=Date.now()+15000;refreshStats();}
+        },200);
+    };
     await refresh();
-    if(active())telegramRefreshTimer=setInterval(()=>{if(!active()){clearInterval(telegramRefreshTimer);return;}void refresh();},5000);
+    refreshStats();
+    if(active()&&!unified)telegramRefreshTimer=setInterval(()=>{if(!active()){clearInterval(telegramRefreshTimer);return;}void refresh();},5000);
 }
 
 function renderDirectMessage(x){
@@ -1957,7 +2003,7 @@ async function renderClients(root){
 function navigate(view) { if(view!=='telegram')clearInterval(telegramRefreshTimer);selectedView=view; const live=['overview','posts','analytics'].includes(view); document.querySelectorAll('.view').forEach(v=>v.classList.add('hidden')); $(live?view:'placeholder').classList.remove('hidden'); if(!live)renderFeature(view).catch(e=>showNotice(e)); $('crumbTitle').textContent=titles[view]||view; document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.view===view)); document.body.classList.remove('nav-open'); }
 $('exportPostAnalytics')?.addEventListener('click',exportPostAnalytics);const accountInsightsForm=$('accountInsightsForm');if(accountInsightsForm){const today=new Date(),from=new Date();from.setDate(today.getDate()-27);accountInsightsForm.elements.namedItem('since').value=from.toISOString().slice(0,10);accountInsightsForm.elements.namedItem('until').value=today.toISOString().slice(0,10);accountInsightsForm.elements.namedItem('period').onchange=()=>{const lifetime=accountInsightsForm.elements.namedItem('period').value==='lifetime';accountInsightsForm.elements.namedItem('since').disabled=lifetime;accountInsightsForm.elements.namedItem('until').disabled=lifetime};accountInsightsForm.onsubmit=e=>{e.preventDefault();loadAccountInsights()};loadAccountInsights()};const businessFrom=$('businessFrom'),businessTo=$('businessTo');if(businessFrom&&businessTo){const today=new Date(),start=new Date();start.setDate(today.getDate()-29);businessTo.value=today.toISOString().slice(0,10);businessFrom.value=start.toISOString().slice(0,10);$('businessLoad').addEventListener('click',loadBusinessAnalytics);$('businessExport').addEventListener('click',exportBusinessCsv)}
 $('nav').addEventListener('click',e=>{const b=e.target.closest('[data-view]');if(b)navigate(b.dataset.view)});document.querySelectorAll('[data-open]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.open)));$('loadMore').addEventListener('click',()=>loadPosts(nextAfter));$('loadMoreAll').addEventListener('click',()=>loadPosts(nextAfter));$('refresh').addEventListener('click',async()=>{ $('refresh').disabled=true; await Promise.all([loadProfile(),loadPosts()]); $('refresh').disabled=false; });$('logout').addEventListener('click',async()=>{await managerFetch('/api/logout',{method:'POST'});location.assign(managerUrl('/login'))});$('menuToggle').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
-const globalSearch=$('globalSearch');if(globalSearch){let searchTimer;const results=$('globalSearchResults');globalSearch.addEventListener('input',()=>{clearTimeout(searchTimer);const q=globalSearch.value.trim();if(q.length<2){results.classList.add('hidden');results.innerHTML='';return}searchTimer=setTimeout(async()=>{try{const d=await api('/api/search?q='+encodeURIComponent(q));results.innerHTML=d.data.map(x=>`<button class="search-result" data-search-view="${esc(x.view)}"><small>${esc(x.type)}</small><b>${esc(x.title||'Без названия')}</b><span>${esc(x.detail||'')}</span></button>`).join('')||'<div class="search-empty">Ничего не найдено</div>';results.classList.remove('hidden')}catch(e){results.innerHTML=`<div class="search-empty">${esc(e.message)}</div>`;results.classList.remove('hidden')}},250)});results.addEventListener('click',e=>{const b=e.target.closest('[data-search-view]');if(!b)return;navigate(b.dataset.searchView);results.classList.add('hidden');globalSearch.value=''});globalSearch.addEventListener('keydown',e=>{if(e.key==='Escape')results.classList.add('hidden');if(e.key==='Enter'){const first=results.querySelector('[data-search-view]');if(first)first.click()}});document.addEventListener('click',e=>{if(!e.target.closest('.global-search'))results.classList.add('hidden')})}async function start(){try{const {user}=await api('/api/session');const can=cap=>user.role==='owner'||user.role==='admin'||(user.permissions&&Object.hasOwn(user.permissions,cap))?user.role==='owner'||user.role==='admin'||user.permissions[cap]===true:({manager:['read','crm','messaging','moderate','ai'],content:['read','publish','moderate','ai'],analyst:['read']}[user.role]||[]).includes(cap);canPublish=can('publish');canManageSettings=can('settings');canUseAi=can('ai');const nav=$('nav');if(can('ai'))nav.insertAdjacentHTML('beforeend','<div class="side-label">ИИ И КОНТРОЛЬ</div><button data-view="knowledge"><i>▤</i>База знаний</button>');if(can('read')&&!can('settings'))nav.insertAdjacentHTML('beforeend','<div class="side-label">СИСТЕМА</div><button data-view="notifications"><i>◉</i>Уведомления</button>');if(can('settings'))nav.insertAdjacentHTML('beforeend','<div class="side-label">УПРАВЛЕНИЕ</div><button data-view="automation"><i>⇢</i>Автоматизация</button><button data-view="staff"><i>♟</i>Сотрудники</button><button data-view="notifications"><i>◉</i>Уведомления</button><button data-view="audit"><i>≡</i>Журнал действий</button><button data-view="integrations"><i>⌘</i>Интеграции</button><button data-view="status"><i>◌</i>Состояние системы</button>');const needed={overview:'read',posts:'read',analytics:'read',telegram:'messaging',direct:'messaging',clients:'crm',pipeline:'crm',requests:'crm',create:'publish',reels:'read',stories:'read',comments:'moderate',calendar:'publish',library:'publish',ai:'ai',settings:'settings'};document.querySelectorAll('#nav button[data-view]').forEach(b=>{const cap=needed[b.dataset.view]||({knowledge:'ai',automation:'settings',staff:'staff',notifications:'read',audit:'settings',integrations:'settings',status:'settings'}[b.dataset.view]);if(cap)b.hidden=!can(cap)});if(!can('crm'))document.querySelector('.global-search')?.classList.add('hidden');if(can('messaging'))navigate('telegram');if(can('read'))await Promise.all([loadProfile(),loadPosts()]);await refreshNotificationCount();if(window.io&&can('read')){const socket=io({path:managerUrl('/socket.io')});socket.on('instagram:event',()=>{refreshNotificationCount();if(selectedView==='direct')refreshActiveDirect?.();else if(selectedView==='overview'){loadProfile();loadPosts()}});socket.on('content:published',()=>{loadPosts()});socket.on('content:changed',()=>refreshActiveCalendar?.())}}catch(e){if(!location.pathname.includes('login'))location.assign(managerUrl('/login'))}}start();
+const globalSearch=$('globalSearch');if(globalSearch){let searchTimer;const results=$('globalSearchResults');globalSearch.addEventListener('input',()=>{clearTimeout(searchTimer);const q=globalSearch.value.trim();if(q.length<2){results.classList.add('hidden');results.innerHTML='';return}searchTimer=setTimeout(async()=>{try{const d=await api('/api/search?q='+encodeURIComponent(q));results.innerHTML=d.data.map(x=>`<button class="search-result" data-search-view="${esc(x.view)}"><small>${esc(x.type)}</small><b>${esc(x.title||'Без названия')}</b><span>${esc(x.detail||'')}</span></button>`).join('')||'<div class="search-empty">Ничего не найдено</div>';results.classList.remove('hidden')}catch(e){results.innerHTML=`<div class="search-empty">${esc(e.message)}</div>`;results.classList.remove('hidden')}},250)});results.addEventListener('click',e=>{const b=e.target.closest('[data-search-view]');if(!b)return;navigate(b.dataset.searchView);results.classList.add('hidden');globalSearch.value=''});globalSearch.addEventListener('keydown',e=>{if(e.key==='Escape')results.classList.add('hidden');if(e.key==='Enter'){const first=results.querySelector('[data-search-view]');if(first)first.click()}});document.addEventListener('click',e=>{if(!e.target.closest('.global-search'))results.classList.add('hidden')})}async function start(){try{const {user}=await api('/api/session');const can=cap=>user.role==='owner'||user.role==='admin'||(user.permissions&&Object.hasOwn(user.permissions,cap))?user.role==='owner'||user.role==='admin'||user.permissions[cap]===true:({manager:['read','crm','messaging','moderate','ai'],content:['read','publish','moderate','ai'],analyst:['read']}[user.role]||[]).includes(cap);canPublish=can('publish');canManageSettings=can('settings');canUseAi=can('ai');const nav=$('nav');if(can('ai'))nav.insertAdjacentHTML('beforeend','<div class="side-label">ИИ И КОНТРОЛЬ</div><button data-view="knowledge"><i>▤</i>База знаний</button>');if(can('read')&&!can('settings'))nav.insertAdjacentHTML('beforeend','<div class="side-label">СИСТЕМА</div><button data-view="notifications"><i>◉</i>Уведомления</button>');if(can('settings'))nav.insertAdjacentHTML('beforeend','<div class="side-label">УПРАВЛЕНИЕ</div><button data-view="automation"><i>⇢</i>Автоматизация</button><button data-view="staff"><i>♟</i>Сотрудники</button><button data-view="notifications"><i>◉</i>Уведомления</button><button data-view="audit"><i>≡</i>Журнал действий</button><button data-view="integrations"><i>⌘</i>Интеграции</button><button data-view="status"><i>◌</i>Состояние системы</button>');const needed={overview:'read',posts:'read',analytics:'read',telegram:'messaging',direct:'messaging',clients:'crm',pipeline:'crm',requests:'crm',create:'publish',reels:'read',stories:'read',comments:'moderate',calendar:'publish',library:'publish',ai:'ai',settings:'settings'};document.querySelectorAll('#nav button[data-view]').forEach(b=>{const cap=needed[b.dataset.view]||({knowledge:'ai',automation:'settings',staff:'staff',notifications:'read',audit:'settings',integrations:'settings',status:'settings'}[b.dataset.view]);if(cap)b.hidden=!can(cap)});if(!can('crm'))document.querySelector('.global-search')?.classList.add('hidden');if(can('messaging'))navigate('telegram');if(can('read'))await Promise.all([loadProfile(),loadPosts()]);await refreshNotificationCount();if(window.io&&can('read')){const socket=io({path:managerUrl('/socket.io')});socket.on('telegram:changed',()=>{if(selectedView==='telegram')refreshActiveTelegram?.()});socket.on('connect',()=>{if(selectedView==='telegram')refreshActiveTelegram?.()});socket.on('instagram:event',()=>{refreshNotificationCount();if(selectedView==='direct')refreshActiveDirect?.();else if(selectedView==='overview'){loadProfile();loadPosts()}});socket.on('content:published',()=>{loadPosts()});socket.on('content:changed',()=>refreshActiveCalendar?.())}}catch(e){if(!location.pathname.includes('login'))location.assign(managerUrl('/login'))}}start();
 
 
 

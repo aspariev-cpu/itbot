@@ -27,36 +27,36 @@ async function hasBotTables(db) {
 
 // Each Telegram user has one CRM client, and each original ticket one CRM request.
 // CRM edits are preserved; bot state changes update the CRM only if its status was not changed independently.
-async function syncTelegram(db) {
+async function syncTelegram(db, ticketId = null) {
     if (!await hasBotTables(db)) return {ready:false,clients:0,requests:0};
     const clients = await db.query(`WITH last_messages AS (
-        SELECT ticket_id,max(sent_at) AS latest FROM telegram_crm_messages GROUP BY ticket_id
+        SELECT ticket_id,max(sent_at) AS latest FROM telegram_crm_messages WHERE ($1::bigint IS NULL OR ticket_id=$1) GROUP BY ticket_id
     ), source_rows AS (
         SELECT DISTINCT ON (t.telegram_id) t.telegram_id,t.name,t.username,${serviceCase} AS service,
             min(t.created_at) OVER(PARTITION BY t.telegram_id) AS first_at,
             max(greatest(t.updated_at,coalesce(lm.latest,t.updated_at))) OVER(PARTITION BY t.telegram_id) AS last_at
-        FROM tickets t LEFT JOIN last_messages lm ON lm.ticket_id=t.id ORDER BY t.telegram_id,t.id DESC
+        FROM tickets t LEFT JOIN last_messages lm ON lm.ticket_id=t.id WHERE ($1::bigint IS NULL OR t.id=$1) ORDER BY t.telegram_id,t.id DESC
     ) INSERT INTO clients(telegram_id,display_name,username,source,service,first_contact_at,last_contact_at,created_at)
       SELECT telegram_id,name,username,'telegram',service,first_at,last_at,first_at FROM source_rows
       ON CONFLICT(telegram_id) DO UPDATE SET last_contact_at=greatest(clients.last_contact_at,EXCLUDED.last_contact_at),updated_at=now()
-      WHERE clients.last_contact_at < EXCLUDED.last_contact_at`);
+      WHERE clients.last_contact_at < EXCLUDED.last_contact_at`,[ticketId]);
     const requests = await db.query(`INSERT INTO requests(client_id,category,title,description,status,created_by,created_at,updated_at,telegram_ticket_id,telegram_ticket_status)
       SELECT c.id,${categoryCase},'Telegram #'||t.id||' · '||(${serviceCase}),
         CASE WHEN t.project IS NULL THEN '' ELSE 'Выбранные возможности: '||left(t.project::text,7000) END,
         ${statusCase},'telegram-bot',t.created_at,t.updated_at,t.id,t.status
-      FROM tickets t JOIN clients c ON c.telegram_id=t.telegram_id
-      ON CONFLICT(telegram_ticket_id) DO NOTHING`);
+      FROM tickets t JOIN clients c ON c.telegram_id=t.telegram_id WHERE ($1::bigint IS NULL OR t.id=$1)
+      ON CONFLICT(telegram_ticket_id) DO NOTHING`,[ticketId]);
     await db.query(`WITH changed AS (
        SELECT r.id,r.status AS previous_status,CASE WHEN r.status=CASE r.telegram_ticket_status WHEN 'working' THEN 'in_progress' WHEN 'closed' THEN 'done' ELSE 'new' END
             THEN ${statusCase} ELSE r.status END AS next_status,t.status AS bot_status
-       FROM requests r JOIN tickets t ON t.id=r.telegram_ticket_id WHERE r.telegram_ticket_status IS DISTINCT FROM t.status
+       FROM requests r JOIN tickets t ON t.id=r.telegram_ticket_id WHERE r.telegram_ticket_status IS DISTINCT FROM t.status AND ($1::bigint IS NULL OR t.id=$1)
     ), updated AS (
        UPDATE requests r SET status=changed.next_status,telegram_ticket_status=changed.bot_status,updated_at=now()
        FROM changed WHERE r.id=changed.id RETURNING r.id,changed.previous_status,r.status
     ) INSERT INTO request_status_history(request_id,previous_status,status,changed_by)
-      SELECT id,previous_status,status,'telegram-bot' FROM updated WHERE previous_status IS DISTINCT FROM status`);
+      SELECT id,previous_status,status,'telegram-bot' FROM updated WHERE previous_status IS DISTINCT FROM status`,[ticketId]);
     await db.query(`UPDATE requests r SET description='Выбранные возможности: '||left(t.project::text,7000),updated_at=now()
-        FROM tickets t WHERE r.telegram_ticket_id=t.id AND r.description='' AND t.project IS NOT NULL`);
+        FROM tickets t WHERE r.telegram_ticket_id=t.id AND r.description='' AND t.project IS NOT NULL AND ($1::bigint IS NULL OR t.id=$1)`,[ticketId]);
     return {ready:true,clients:clients.rowCount || 0,requests:requests.rowCount || 0};
 }
 

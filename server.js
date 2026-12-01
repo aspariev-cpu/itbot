@@ -4,6 +4,11 @@ const { Telegraf, Markup } = require('telegraf');
 const { Pool } = require('pg');
 const { registerInstagram } = require('./instagram');
 const crmBridge = require('./telegram-crm');
+const aiSettings = require('./telegram-ai/settings');
+const { createAssistant, log: logAi } = require('./telegram-ai/assistant');
+const { createActions } = require('./telegram-ai/actions');
+const { createTelegramProvider } = require('./telegram-ai/provider');
+const { findAiKnowledge } = require('./manager/src/ai-simulation');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -52,7 +57,9 @@ let httpServer;
 let ready = false;
 let crmTimer;
 let outboxRun;
-const processCrmOutbox = crmBridge.createOutboxWorker({pool,bot,groupId:GROUP_ID,withClientLock,logError});
+let assistant;
+let aiActions;
+const processCrmOutbox = crmBridge.createOutboxWorker({pool,bot,groupId:GROUP_ID,withClientLock,logError,allowLegacyAi:!embedded,onChange:wakeManager});
 function runCrmOutbox() {
     if (!ready || outboxRun) return;
     outboxRun = processCrmOutbox().finally(() => { outboxRun = undefined; });
@@ -64,8 +71,8 @@ function startCrmOutbox() {
     crmTimer.unref();
 }
 let notifyManager;
-function wakeManager() {
-    if (embedded) notifyManager?.();
+function wakeManager(ticketId) {
+    if (embedded) notifyManager?.(ticketId);
     else crmBridge.wakeService(process.env.CRM_MANAGER_URL);
 }
 
@@ -159,9 +166,13 @@ function cardText(row) {
 function cardKeyboard(row) {
     if (row.status === 'closed') return { inline_keyboard: [] };
     const buttons = [];
+    if (assistant && row.status === 'working') buttons.push(Markup.button.callback('Передать ИИ', 'resume:' + row.id));
     if (row.status === 'new') buttons.push(Markup.button.callback('Взять в работу', `work:${row.id}`));
     buttons.push(Markup.button.callback('Закрыть заявку', `close:${row.id}`));
-    return Markup.inlineKeyboard([buttons]).reply_markup;
+    const rows = [buttons];
+    if (assistant) rows.push([Markup.button.callback('Сводка', 'summary:' + row.id),
+        Markup.button.callback('О клиенте', 'client:' + row.id)]);
+    return Markup.inlineKeyboard(rows).reply_markup;
 }
 
 async function refreshCard(row) {
@@ -219,7 +230,7 @@ async function createTicket(db, user, service, project) {
             topic, row.card_message_id, row.id
         ]);
         await db.query('COMMIT');
-        wakeManager();
+        wakeManager(row.id);
         return row;
     } catch (error) {
         const rolledBack = await db.query('ROLLBACK').then(() => true, () => false);
@@ -279,7 +290,7 @@ async function contact(user, service, project, resumeOnly = false) {
             }
         }
         const notified = await deliverWelcome(db,user,row);
-        wakeManager();
+        wakeManager(row.id);
         return {id:row.id,notified};
     });
 }
@@ -375,9 +386,10 @@ function isDeveloper(ctx) {
     return String(ctx.chat?.id) === GROUP_ID && admins.has(String(ctx.from?.id));
 }
 
-bot.action(/^(work|close):(\d{1,18})$/, async ctx => {
+bot.action(/^(work|close|resume|summary|client):(\d{1,18})$/, async ctx => {
     if (!isDeveloper(ctx)) return ctx.answerCbQuery('Нет доступа', { show_alert: true });
     const [, action, id] = ctx.match;
+    if (!embedded && !['work','close'].includes(action)) return ctx.answerCbQuery('Действие недоступно');
     const message = ctx.callbackQuery.message;
     let answered = false;
     const answer = async (text, alert = false) => {
@@ -393,14 +405,35 @@ bot.action(/^(work|close):(\d{1,18})$/, async ctx => {
             [id, message?.message_thread_id || null, message?.message_id || null]
         );
         if (!match.rowCount) return await answer('Карточка заявки недоступна', true);
+        if (['summary','client'].includes(action)) {
+            const { rows:[details] } = await pool.query('SELECT t.name,t.username,t.service,w.summary FROM tickets t ' +
+                'LEFT JOIN telegram_ai_work w ON w.ticket_id=t.id WHERE t.id=$1',[id]);
+            if (!details) return answer('Заявка не найдена',true);
+            const info = action === 'summary' ? details.summary || 'Сводка ещё не собрана.' :
+                [details.name,details.username && '@'+details.username,serviceById.get(details.service)?.name].filter(Boolean).join(' · ');
+            return answer(info.slice(0,200),true);
+        }
+        if (action === 'resume') {
+            const row = await controlTelegramAi(id,'resume',{telegramId:ctx.from.id,updateId:ctx.update.update_id});
+            if (!row) return answer('Диалог недоступен',true);
+            return answer(await aiSettings.channelEnabled(pool) ? 'ИИ ответит на следующее сообщение клиента' :
+                'Диалог передан ИИ. Глобально автоответы приостановлены.');
+        }
         await withClientLock(match.rows[0].telegram_id, async db => {
-            const row = await changeStatus(db, action === 'work'
-                ? `UPDATE tickets SET status='working', developer_id=$3, accepted_at=now(), updated_at=now(),
+            const setStatus = async tx => {
+                if (assistant && !await acceptAssistantUpdate(tx,id,ctx.update.update_id)) return null;
+                const changed = await changeStatus(tx, action === 'work'
+                    ? `UPDATE tickets SET status='working', developer_id=$3, accepted_at=now(), updated_at=now(),
                        card_message_id=COALESCE(card_message_id,$2) WHERE id=$1 AND status='new' RETURNING *`
-                : `UPDATE tickets SET status='closed', closed_at=now(), updated_at=now(),
+                    : `UPDATE tickets SET status='closed', closed_at=now(), updated_at=now(),
                        card_message_id=COALESCE(card_message_id,$2) WHERE id=$1 AND status!='closed' RETURNING *`,
-                action === 'work' ? [id, message.message_id, ctx.from.id] : [id, message.message_id], ctx.from.id);
+                    action === 'work' ? [id, message.message_id, ctx.from.id] : [id, message.message_id], ctx.from.id);
+                if (changed && assistant) await aiSettings.cancel(tx,id,'Диалог закрыт или передан разработчику');
+                return changed;
+            };
+            const row = assistant ? await aiSettings.transaction(db,setStatus) : await setStatus(db);
             if (!row) return answer('Статус уже изменён');
+            if (assistant) logAi(action === 'work' ? 'human_control' : 'ticket_closed',{ticket_id:id});
             await answer(labels[row.status]);
 
             const work = row.status === 'working';
@@ -416,7 +449,7 @@ bot.action(/^(work|close):(\d{1,18})$/, async ctx => {
                 const sent = await bot.telegram.sendMessage(row.telegram_id, text);
                 await crmBridge.recordMessage(db,row.id,sent,{origin:'bot',direction:'outbound',privateId:sent.message_id});
             } catch (e) { logError('Уведомление клиента',e); }
-            wakeManager();
+            wakeManager(row.id);
             if (!work) {
                 try {
                     await bot.telegram.closeForumTopic(GROUP_ID, Number(row.thread_id));
@@ -435,6 +468,73 @@ bot.action(/^(work|close):(\d{1,18})$/, async ctx => {
     }
 });
 
+async function acceptAssistantUpdate(db,ticketId,updateId) {
+    const {rowCount}=await db.query('INSERT INTO telegram_ai_updates(update_id,ticket_id) VALUES($1,$2) ON CONFLICT DO NOTHING',
+        [updateId,ticketId]);
+    return rowCount>0;
+}
+
+async function controlTelegramAi(id, action, actor) {
+    if (!assistant || !['work','resume'].includes(action)) return null;
+    const { rows:[ticket] } = await pool.query("SELECT telegram_id FROM tickets WHERE id=$1 AND status<>'closed'",[id]);
+    if (!ticket) return null;
+    return withClientLock(ticket.telegram_id, async db => {
+        const row = await aiSettings.transaction(db, async tx => {
+            if (actor.updateId && !await acceptAssistantUpdate(tx,id,actor.updateId)) return null;
+            const next = action === 'work' ? 'working' : 'new';
+            const { rows:[saved] } = await tx.query("UPDATE tickets SET status=$2,developer_id=CASE WHEN $2='working' THEN $3::bigint ELSE NULL END," +
+                "accepted_at=CASE WHEN $2='working' THEN now() END,updated_at=now() WHERE id=$1 AND status<>'closed' RETURNING *",
+                [id,next,actor.telegramId || null]);
+            if (!saved) return null;
+            if (actor.telegramId) await tx.query('INSERT INTO ticket_status_history(ticket_id,status,actor_id) VALUES($1,$2,$3)',
+                [id,next,actor.telegramId]);
+            else await tx.query("INSERT INTO audit_log(actor,action,subject) VALUES($1,$2,$3)", [actor.login,'telegram.ai.'+action,id]);
+            await aiSettings.cancel(tx,id,action === 'work' ? 'Разработчик взял диалог' : 'Автоответы возобновлены со следующего входящего');
+            if (action === 'resume') await tx.query("UPDATE telegram_ai_work SET state='cancelled',reason='Автоответы возобновлены со следующего входящего'," +
+                "owner=NULL,lease_until=NULL,updated_at=now() WHERE ticket_id=$1 AND state='unknown'",[id]);
+            return saved;
+        });
+        if (row) {
+            logAi(action === 'work' ? 'human_control' : 'automation_resumed',{ticket_id:id});
+            wakeManager(row.id);
+            await refreshCard(row).catch(error => logError('Обновление карточки',error));
+        }
+        return row;
+    });
+}
+
+bot.action('ai-developer', async ctx => {
+    if (ctx.chat?.type !== 'private' || !assistant) return ctx.answerCbQuery('Действие недоступно');
+    const sent = await withClientLock(ctx.from.id,async db => {
+        const row = await latestTicket(db,ctx.from.id,true);
+        if (!row?.thread_id) return false;
+        const { rows:[claimed] } = await db.query("UPDATE telegram_ai_work SET notified_at=now() WHERE ticket_id=$1 " +
+            "AND (notified_at IS NULL OR notified_at<now()-interval '30 minutes') RETURNING summary",[row.id]);
+        if (claimed) await bot.telegram.sendMessage(GROUP_ID,'Клиент просит связаться с разработчиком. Заявка #' + row.id +
+            (claimed.summary ? '\nСводка: '+claimed.summary : ''),{message_thread_id:Number(row.thread_id)});
+        return true;
+    });
+    return ctx.answerCbQuery(sent ? 'Запрос передан в тему заявки' : 'Сначала оставьте заявку');
+});
+
+bot.action(/^ai-asset:([a-z0-9-]{1,48})$/, async ctx => {
+    if (ctx.chat?.type !== 'private' || !aiActions?.allowedButtons.has(ctx.match[1])) return ctx.answerCbQuery('Материал недоступен');
+    await ctx.answerCbQuery();
+    await withClientLock(ctx.from.id,async db => {
+        const row = await latestTicket(db,ctx.from.id,true);
+        if (!row || !await acceptAssistantUpdate(db,row.id,ctx.update.update_id)) return;
+        const asset = await aiActions.sendAsset(ctx.chat.id,ctx.match[1]);
+        if (!asset) return;
+        await crmBridge.recordMessage(db,row.id,asset,{origin:'ai',direction:'outbound',privateId:asset.message_id});
+        wakeManager(row.id);
+        const copy = await bot.telegram.copyMessage(GROUP_ID, ctx.chat.id, asset.message_id, {message_thread_id:Number(row.thread_id)});
+        await db.query('INSERT INTO ticket_messages(ticket_id,private_message_id,group_message_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+            [row.id,asset.message_id,copy.message_id]);
+        await crmBridge.recordMessage(db,row.id,asset,{origin:'ai',direction:'outbound',privateId:asset.message_id,groupId:copy.message_id});
+        wakeManager();
+    }).catch(() => ctx.reply('Материал сейчас недоступен.').catch(() => {}));
+});
+
 async function relay(db, ctx, row, fromClient) {
     const source = fromClient ? 'private_message_id' : 'group_message_id';
     const target = fromClient ? 'group_message_id' : 'private_message_id';
@@ -450,8 +550,20 @@ async function relay(db, ctx, row, fromClient) {
         return;
     }
     if (fromClient) {
-        await crmBridge.recordMessage(db,row.id,message,{origin:'client',direction:'inbound',privateId:message.message_id});
-        wakeManager();
+        if (assistant) {
+            const enqueued = await aiSettings.transaction(db,async tx => {
+                const id = await crmBridge.recordMessage(tx,row.id,message,{origin:'client',direction:'inbound',privateId:message.message_id});
+                const fresh = await acceptAssistantUpdate(tx,row.id,ctx.update.update_id);
+                const queued = fresh && await aiSettings.enqueue(tx,row.id,id);
+                const event = queued ? 'inbound_accepted' : !fresh ? 'duplicate_update' :
+                    row.status !== 'new' ? 'human_control' :
+                    await aiSettings.channelEnabled(tx) ? 'inbound_saved_without_auto' : 'channel_disabled';
+                logAi(event,{ticket_id:row.id,latest_id:id});
+                return queued;
+            });
+            if (enqueued) assistant.wake();
+        } else await crmBridge.recordMessage(db,row.id,message,{origin:'client',direction:'inbound',privateId:message.message_id});
+        wakeManager(row.id);
     }
     const reply = rows.find(pair => Number(pair.original) === replyId);
     const extra = {
@@ -466,7 +578,7 @@ async function relay(db, ctx, row, fromClient) {
         [row.id, fromClient ? message.message_id : copy.message_id, fromClient ? copy.message_id : message.message_id]
     );
     await crmBridge.recordMessage(db,row.id,message,{origin:fromClient?'client':'group',direction:fromClient?'inbound':'outbound',privateId:fromClient?message.message_id:copy.message_id,groupId:fromClient?copy.message_id:message.message_id});
-    if (!fromClient) wakeManager();
+    wakeManager(row.id);
 }
 
 async function reopenTicket(db, row) {
@@ -489,6 +601,19 @@ async function reopenTicket(db, row) {
     }
     return reopened;
 }
+
+bot.command('ai', async ctx => {
+    const thread = ctx.message?.message_thread_id;
+    if (!assistant || !thread || !isDeveloper(ctx)) return;
+    const { rows:[ticket] } = await pool.query("SELECT telegram_id FROM tickets WHERE thread_id=$1 AND status<>'closed'",[thread]);
+    if (!ticket) return;
+    await withClientLock(ticket.telegram_id,async db => {
+        const { rows:[row] } = await db.query("SELECT * FROM tickets WHERE thread_id=$1 AND status<>'closed'",[thread]);
+        if (!row) return;
+        const id = await refreshCard(row);
+        if (!row.card_message_id && id) await db.query('UPDATE tickets SET card_message_id=$2 WHERE id=$1',[row.id,id]);
+    });
+});
 
 bot.on('message', async ctx => {
     const message = ctx.message;
@@ -540,11 +665,18 @@ bot.on('message', async ctx => {
 bot.catch(error => logError('Telegram', error));
 pool.on('error', error => logError('PostgreSQL', error));
 
-async function startTelegram({ listen = true, onInbound } = {}) {
+async function startTelegram({ listen = true, onInbound, ai } = {}) {
     notifyManager = onInbound;
     await pool.query(schema);
     await pool.query(crmBridge.schema);
     await pool.query('UPDATE tickets SET greeted_at=created_at WHERE card_message_id IS NULL AND greeted_at IS NULL AND thread_id IS NOT NULL');
+    if (ai) {
+        await pool.query(aiSettings.schema);
+        aiActions = createActions({bot,publicDir,services,webAppUrl,pool});
+        await pool.query("UPDATE telegram_crm_outbox SET state='cancelled',last_error='Заменено обработчиком Telegram AI',updated_at=now() WHERE actor='telegram-ai' AND state='queued'");
+        assistant = createAssistant({pool,bot,groupId:GROUP_ID,withClientLock,recordMessage:crmBridge.recordMessage,
+            generate:createTelegramProvider(pool),knowledge:findAiKnowledge,actions:aiActions,changed:wakeManager});
+    }
     bot.botInfo = await bot.telegram.getMe();
     if (listen) httpServer = app.listen(Number(PORT), '0.0.0.0', () => console.log('HTTP port', PORT));
     if (useWebhook) {
@@ -564,7 +696,7 @@ async function stopTelegram() {
     if (!useWebhook) {
         try { bot.stop('shutdown'); } catch { /* Polling has not started. */ }
     }
-    await outboxRun;
+    await Promise.all([outboxRun,assistant?.stop()]);
 }
 
 if (require.main === module) {
@@ -581,5 +713,5 @@ if (require.main === module) {
     });
   }
 }
-module.exports = { app, startTelegram, stopTelegram, wakeOutbox: () => { if (ready) void runCrmOutbox(); } };
+module.exports = { app, startTelegram, stopTelegram, controlTelegramAi, startAssistant: () => assistant?.start(), wakeOutbox: () => { if (ready) void runCrmOutbox(); } };
 

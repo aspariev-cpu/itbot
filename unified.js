@@ -104,12 +104,13 @@ async function start() {
         server.listen(port, '0.0.0.0');
         await listening;
         phase = 'Telegram startup';
-        await telegram.startTelegram({ listen: false, onInbound: manager.wakeTelegramAi });
+        await telegram.startTelegram({ listen: false, onInbound: manager.telegramChanged, ai: true });
         if (stopping) return;
         phase = 'Manager startup';
-        await manager.startManager({ listen: false, onOutbox: telegram.wakeOutbox,
+        await manager.startManager({ listen: false, onOutbox: telegram.wakeOutbox, onControl:telegram.controlTelegramAi,
             diagnostics: () => diagnostics(connections.size, pool, manager) });
         if (stopping) return;
+        telegram.startAssistant();
         ready = true;
         console.log('ITCherkessk unified HTTP port', port);
     } catch {

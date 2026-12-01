@@ -36,10 +36,11 @@ async function recordMessage(db, ticketId, message, { origin, direction, private
     }
     const content = describeMessage(message);
     const sentAt = Number.isFinite(Number(message.date)) && Number(message.date) > 0 ? new Date(Number(message.date) * 1000) : new Date();
-    await db.query(`INSERT INTO telegram_crm_messages(ticket_id,private_message_id,group_message_id,direction,origin,message_type,body,attachments,sent_at)
+    const { rows:[saved] } = await db.query(`INSERT INTO telegram_crm_messages(ticket_id,private_message_id,group_message_id,direction,origin,message_type,body,attachments,sent_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
-        ON CONFLICT(ticket_id,private_message_id) DO UPDATE SET group_message_id=coalesce(telegram_crm_messages.group_message_id,EXCLUDED.group_message_id)`,
+        ON CONFLICT(ticket_id,private_message_id) DO UPDATE SET group_message_id=coalesce(telegram_crm_messages.group_message_id,EXCLUDED.group_message_id) RETURNING id`,
         [ticketId, privateId, groupId, direction, origin, content.type, content.body, JSON.stringify(content.attachments), sentAt]);
+    return saved.id;
 }
 
 function wakeService(raw) {
@@ -51,7 +52,7 @@ function wakeService(raw) {
     } catch { /* Optional wake-up; queued data remains durable. */ }
 }
 
-function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
+function createOutboxWorker({ pool, bot, groupId, withClientLock, logError, allowLegacyAi = true, onChange = () => {} }) {
     let busy = false;
     return async function runOutbox() {
         if (busy) return;
@@ -61,7 +62,7 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
             await pool.query("UPDATE telegram_crm_outbox SET state='unknown',last_error='Отправка могла состояться. Проверьте чат.',updated_at=now() WHERE state='sending' AND updated_at < now()-interval '10 minutes'");
             // A closed or missing ticket is never a valid target.
             await pool.query("UPDATE telegram_crm_outbox o SET state='cancelled',last_error='Заявка закрыта или отсутствует.',updated_at=now() WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.id=o.ticket_id AND t.status<>'closed')");
-            const { rows:[next] } = await pool.query("SELECT o.id,t.telegram_id FROM telegram_crm_outbox o JOIN tickets t ON t.id=o.ticket_id WHERE o.state='queued' ORDER BY o.id LIMIT 1");
+            const { rows:[next] } = await pool.query("SELECT o.id,t.telegram_id FROM telegram_crm_outbox o JOIN tickets t ON t.id=o.ticket_id WHERE o.state='queued' AND ($1 OR o.actor<>'telegram-ai') ORDER BY o.id LIMIT 1",[allowLegacyAi]);
             if (!next) return;
             await withClientLock(next.telegram_id, async db => {
                 await db.query(`UPDATE telegram_crm_outbox o SET state='cancelled',last_error='Условия автоответа изменились',updated_at=now()
@@ -97,6 +98,7 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
                     // Keep the reservation; it becomes unknown, not retried.
                     throw error;
                 }
+                onChange();
                 if (job.thread_id) {
                     try {
                         const copied = await bot.telegram.copyMessage(groupId, String(job.telegram_id), message.message_id, {message_thread_id:Number(job.thread_id)});
@@ -109,6 +111,7 @@ function createOutboxWorker({ pool, bot, groupId, withClientLock, logError }) {
                     }
                 }
             });
+            onChange();
         } catch (error) { logError('CRM: очередь Telegram',error); }
         finally { busy = false; }
     };

@@ -334,6 +334,7 @@ async function migrate(db = pool) {
             id BIGSERIAL PRIMARY KEY, provider TEXT NOT NULL, model TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
             output_tokens INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
+        ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'shared';
         CREATE INDEX IF NOT EXISTS ai_usage_created_idx ON ai_usage(created_at DESC);
         CREATE TABLE IF NOT EXISTS media_assets (
             id BIGSERIAL PRIMARY KEY, object_key TEXT NOT NULL UNIQUE, public_url TEXT, original_name TEXT NOT NULL,

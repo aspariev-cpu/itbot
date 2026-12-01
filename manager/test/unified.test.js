@@ -14,7 +14,7 @@ async function listen(server) {
     return server.address().port;
 }
 
-test('unified launcher serves both apps, preserves sessions and streams a large upload', { timeout: 35000 }, async t => {
+test('unified service handles Telegram AI, protects CRM sessions and streams large uploads', { timeout: 65000 }, async t => {
     const appOrigin = 'https://unified.test';
     const probe = createServer();
     const port = await listen(probe);
@@ -36,7 +36,9 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
         DATA_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString('base64'),
         INIT_ADMIN_LOGIN: owner.login, INIT_ADMIN_PASSWORD: owner.password,
         META_WEBHOOK_VERIFY_TOKEN: 'synthetic-verifier', META_APP_SECRET: 'synthetic-signing-secret',
-        INSTAGRAM_ACCOUNT_ID: '99', AI_AUTO_REPLY_ENABLED: 'false',
+        INSTAGRAM_ACCOUNT_ID: '99', INSTAGRAM_DIRECT_ENABLED: 'false', AI_AUTO_REPLY_ENABLED: 'false',
+        AI_PROVIDER:'groq', AI_MODEL:'openai/gpt-oss-120b', GROQ_API_KEY:'synthetic-groq-key', AI_FREE_ONLY:'true',
+        AI_CONFIRMED_FREE_PROVIDERS:'groq', AI_DAILY_REQUEST_LIMIT:'30', AI_MONTHLY_TOKEN_LIMIT:'0',
         STORAGE_ENDPOINT: 'http://127.0.0.1:' + storagePort, STORAGE_BUCKET: 'test-bucket',
         STORAGE_ACCESS_KEY: 'synthetic-key', STORAGE_SECRET_KEY: 'synthetic-secret', STORAGE_REGION: 'us-east-1'
     };
@@ -47,6 +49,10 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
     t.after(() => db.close());
     let logs = '';
     const calls = [];
+    let nextGroq;
+    let nextTelegram;
+    const complete = {reply:'Ответ фикстуры: какие роли нужны?',summary:'CRM: роли и отчётность',handoff:null,
+        buttons:['dika-demo','miniapp','https://invalid.example']};
     async function launch() {
         const child = fork(join(__dirname, '../../unified.js'), [], {
             execArgv: ['--require', join(__dirname, '../test-support/unified-preload.cjs')],
@@ -56,6 +62,16 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
             stream.on('data', chunk => { logs = (logs + chunk).slice(-4096); });
         }
         child.on('message', async message => {
+            if (message.external) {
+                const {id,kind,data} = message.external;
+                calls.push({method:kind,body:data});
+                const handler = kind === 'groq' ? nextGroq : nextTelegram;
+                if (kind === 'groq') nextGroq=undefined;
+                else nextTelegram=undefined;
+                const result = handler ? await handler() : kind === 'groq' ? complete : null;
+                if (child.connected) child.send({id,result});
+                return;
+            }
             if (!message.database) { calls.push(message); return; }
             const { id, sql, params } = message.database;
             let reply;
@@ -156,14 +172,15 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
         const packet = await get(url, { method: 'POST', headers: {...requestHeaders, 'content-type': 'text/plain'}, body: '40' });
         assert.equal(await packet.text(), 'ok');
         assert.match(await (await get(url, { headers: requestHeaders })).text(), expected);
+        return url;
     }
     await socketCheck({ origin: appOrigin }, /^44/);
-    await socketCheck(headers, /^40/);
+    const crmSocket = await socketCheck(headers, /^40/);
 
     async function memory() {
         const response = await get('/manager/api/system/status', { headers });
         const { runtime } = await response.json();
-        assert.ok(runtime.timers >= 4);
+        assert.ok(runtime.timers >= 2);
         return runtime.memoryBytes.rss;
     }
     const idleRss = await memory();
@@ -203,7 +220,112 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
     assert.ok(sampledPeak < limit, 'Sampled peak RSS exceeds 512 MiB');
     t.diagnostic('Unified application process with external test DB: RSS idle ' +
         Math.round(idleRss / 1048576) + ' MiB, sampled upload peak ' + Math.round(sampledPeak / 1048576) + ' MiB');
+    const clientId = 501;
+    const update = payload => get('/telegram/webhook',{method:'POST',headers:telegramHeaders,body:JSON.stringify(payload)});
+    const inbound = async (id,text,user=clientId) => {
+        const res = await update({update_id:id,message:{message_id:id,date:Math.floor(Date.now()/1000),
+            chat:{id:user,type:'private',first_name:'Fixture'},from:{id:user,is_bot:false,first_name:'Fixture'},text}});
+        assert.equal(res.status,200,logs);
+    };
+    const getTicket = async user => (await db.query('SELECT * FROM tickets WHERE telegram_id=$1',[user])).rows[0];
+    const waitFor = async (callback,message) => {
+        for(let i=0;i<100;i++){
+            const result=await callback();
+            if(result)return result;
+            await delay(80);
+        }
+        assert.fail(message+'\n'+logs);
+    };
+    const waitState = (id,state) => waitFor(async()=>{
+        const {rows:[row]} = await db.query('SELECT * FROM telegram_ai_work WHERE ticket_id=$1',[id]);
+        return row?.state===state && row;
+    },'Expected assistant state '+state);
+    await db.query("INSERT INTO knowledge_documents(title,body,enabled) VALUES('CRM','Отчётность на десять сотрудников',true)");
+    const first = await getTicket(clientId);
+    await inbound(100,'Нужна CRM');
+    assert.match(await (await get(crmSocket,{headers})).text(), /telegram:changed/);
+    await inbound(101,'На десять сотрудников');
+    await inbound(101,'На десять сотрудников');
+    const sent = await waitState(first.id,'sent');
+    await waitFor(async()=>Boolean((await db.query('SELECT group_message_id FROM telegram_ai_work WHERE ticket_id=$1',[first.id])).rows[0]?.group_message_id),'AI answer mirrored');
+    assert.equal(calls.filter(call=>call.method==='groq').length,1);
+    const prompt = calls.find(call=>call.method==='groq').body.messages[1].content;
+    assert.match(prompt,/Нужна CRM.*На десять сотрудников/s);
+    assert.match(prompt,/Отчётность/);
+    const outgoing = calls.find(call=>call.method==='telegram-send');
+    assert.equal(outgoing.body.chat_id,'501');
+    assert.deepEqual(outgoing.body.reply_markup.inline_keyboard.map(([b])=>b.url||b.web_app.url),[appOrigin+'/demo/',appOrigin+'/']);
+    assert.ok(sent.private_message_id);
+    assert.ok(calls.some(call=>call.method==='sendChatAction'));
+    const record = await (await get('/manager/api/telegram/threads/'+first.id,{headers})).json();
+    assert.equal(record.assistant.summary,complete.summary);
+    assert.equal(record.messages.filter(row=>row.direction==='inbound').length,2);
+    assert.equal(record.messages.filter(row=>row.origin==='ai').length,1);
+    assert.ok(record.ticket.request_id);
+    const press = async (action,id,actor=123,thread=first.thread_id) => {
+        const result=await update({update_id:id,callback_query:{id:String(id),from:{id:actor,first_name:'Staff',is_bot:false},
+            chat_instance:'fixture',data:action+':'+first.id,message:{message_id:Number(first.card_message_id),
+                message_thread_id:Number(thread),date:1,text:'карточка',chat:{id:-100123,type:'supergroup',title:'Fixture'}}}});
+        assert.equal(result.status,200);
+    };
+    let release;
+    nextGroq=()=>new Promise(resolve=>{release=resolve;});
+    await inbound(102,'Обсудим роли?');
+    await waitFor(()=>release,'Groq started');
+    const generationRss=await memory();
+    assert.ok(generationRss<limit);
+    t.diagnostic('RSS during Telegram AI generation: '+Math.round(generationRss/1048576)+' MiB');
+    await press('work',103,999);
+    assert.equal((await getTicket(clientId)).status,'new');
+    await press('work',104);
+    assert.equal((await getTicket(clientId)).status,'working');
+    release(complete);
+    await waitState(first.id,'cancelled');
+    await inbound(105,'Сообщение для разработчика');
+    assert.equal(calls.filter(call=>call.method==='telegram-send').length,1);
+    const manual = await update({update_id:107,message:{message_id:107,date:Math.floor(Date.now()/1000),
+        message_thread_id:Number(first.thread_id),chat:{id:-100123,type:'supergroup',title:'Fixture'},from:{id:123,is_bot:false,first_name:'Staff'},
+        text:'Ответ разработчика вручную'}});
+    assert.equal(manual.status,200);
+    assert.ok((await db.query("SELECT 1 FROM telegram_crm_messages WHERE ticket_id=$1 AND origin='group' AND body='Ответ разработчика вручную'",
+        [first.id])).rows.length);
+    await press('resume',106);
+    assert.equal((await getTicket(clientId)).status,'new');
+    await press('work',104);
+    assert.equal((await getTicket(clientId)).status,'new','a replay of a staff action must not take over again');
+    const toggle = enabled => get('/manager/api/telegram/ai/settings',{method:'PATCH',
+        headers:{...headers,'content-type':'application/json'},body:JSON.stringify({enabled})});
+    assert.equal((await toggle(false)).status,200);
+    await inbound(108,'Сообщение при глобальной паузе');
+    assert.equal((await db.query('SELECT state FROM telegram_ai_work WHERE ticket_id=$1',[first.id])).rows[0].state,'cancelled');
+    assert.equal((await toggle(true)).status,200);
+
+    nextGroq=async()=>({status:429,headers:{'retry-after':'90'}});
+    await inbound(110,'Отдельный проект для второго клиента',502);
+    const second=await getTicket(502);
+    const retry=await waitFor(async()=>{
+        const {rows:[row]}=await db.query('SELECT * FROM telegram_ai_work WHERE ticket_id=$1',[second.id]);
+        return row?.state==='queued' && row.reason && row;
+    },'Retry-After stored');
+    assert.ok(new Date(retry.run_at).getTime()-Date.now()>80000);
+    const isolated=calls.filter(call=>call.method==='groq').at(-1).body.messages[1].content;
+    assert.doesNotMatch(isolated,/Нужна CRM|Сообщение для разработчика/);
+    nextTelegram=async()=>({status:429,retryAfter:90});
+    await db.query('UPDATE telegram_ai_work SET run_at=now() WHERE ticket_id=$1',[second.id]);
+    const ready=await waitState(second.id,'ready');
+    assert.ok(new Date(ready.run_at).getTime()-Date.now()>80000);
+    nextTelegram=async()=>({unknown:true});
+    const generations=calls.filter(call=>call.method==='groq').length;
+    await db.query('UPDATE telegram_ai_work SET run_at=now() WHERE ticket_id=$1',[second.id]);
+    await waitState(second.id,'unknown');
+    assert.equal(calls.filter(call=>call.method==='groq').length,generations);
+    assert.equal((await db.query("SELECT count(*)::int AS count FROM telegram_crm_messages WHERE origin='ai' AND ticket_id=$1",[second.id])).rows[0].count,0);
     await stop();
+    const { rows:[pending] } = await db.query("INSERT INTO telegram_crm_messages(ticket_id,private_message_id,direction,origin,body) " +
+        "VALUES($1,111,'inbound','client','Новая задача после перезапуска') RETURNING id",[first.id]);
+    await db.query("UPDATE telegram_ai_work SET state='generating',latest_id=$2,claimed_id=$2," +
+        "lease_until=now()-interval '1 second',generation_attempts=1,decision=NULL WHERE ticket_id=$1",[first.id,pending.id]);
+    await db.query("UPDATE telegram_ai_work SET state='sending',lease_until=now()-interval '1 second' WHERE ticket_id=$1",[second.id]);
 
     const sendCount = calls.filter(call => call.method === 'sendMessage').length;
     const stopAfterRestart = await launch();
@@ -211,8 +333,12 @@ test('unified launcher serves both apps, preserves sessions and streams a large 
     assert.equal((await submitTicket()).status, 200, logs);
     assert.equal((await get(metaPath, webhook)).status, 200);
     assert.equal((await db.query('SELECT count(*)::int AS count FROM webhook_events')).rows[0].count, 1);
-    assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 1);
-    assert.equal(calls.filter(call => call.method === 'sendMessage').length, sendCount);
+    await waitState(second.id,'unknown');
+    assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 2);
+    await waitState(first.id,'sent');
+    await waitFor(async()=>Boolean((await db.query(
+        'SELECT group_message_id FROM telegram_ai_work WHERE ticket_id=$1',[first.id])).rows[0]?.group_message_id),'Recovered answer mirrored');
+    assert.equal(calls.filter(call => call.method === 'sendMessage').length, sendCount+1);
     assert.equal(calls.filter(call => call.method === 'setWebhook').length, 2);
     await stopAfterRestart();
 });
