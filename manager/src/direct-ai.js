@@ -85,7 +85,12 @@ function modeFor(client, config) {
 }
 
 function allowedMode(mode, config, automaticAvailable) {
-    return mode !== 'off' && (mode !== 'auto' || (config.enabled && automaticAvailable()));
+    if (process.env.INSTAGRAM_DIRECT_ENABLED === 'false') {
+        return false;
+    }
+
+    return mode !== 'off' &&
+        (mode !== 'auto' || (config.enabled && automaticAvailable()));
 }
 
 async function queueReply(db, clientId, inboundId, mode) {

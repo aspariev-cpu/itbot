@@ -32,7 +32,9 @@ const { createDirectPoll } = require('./direct-poll');
 const directAi = createDirectAi({
     pool, generate: generateDirectReply, findKnowledge: findAiKnowledge, sendMessage: instagram.sendMessage,
     enqueueEvent: automation.enqueueAutomation,
-    automaticAvailable: () => process.env.AI_AUTO_REPLY_ENABLED === 'true',
+    automaticAvailable: () =>
+    process.env.INSTAGRAM_DIRECT_ENABLED !== 'false' &&
+    process.env.AI_AUTO_REPLY_ENABLED === 'true',
     accountId: () => process.env.INSTAGRAM_ACCOUNT_ID
 });
 
@@ -1887,7 +1889,11 @@ async function startManager({ listen = true, onOutbox, diagnostics } = {}) {
         accountId: () => process.env.INSTAGRAM_ACCOUNT_ID, pageId: () => process.env.INSTAGRAM_PAGE_ID,
         enabled: () => process.env.AI_AUTO_REPLY_ENABLED === 'true',
         onUpdate: () => io.to('admins').emit('instagram:event', { receivedAt: new Date().toISOString() }) });
+    if (process.env.INSTAGRAM_DIRECT_ENABLED !== 'false') {
     schedule(pollDirect, 30000, 'Instagram Direct polling failed')();
+} else {
+    console.log('Instagram Direct polling disabled');
+}
     schedule(syncTelegramCrm, 10000, 'Telegram CRM sync failed')();
     const runTelegramAuto = telegramAuto.createTelegramAuto({
         pool, transaction: action => directTransaction(pool, action), generate: generateDirectReply,
@@ -2125,9 +2131,14 @@ async function processInstagramEvent(payload) {
     let selfTests = 0;
     for (const event of events) {
         const { type,value,sender,recipient,messageId,time } = event;
-        if (type === 'messages' && messageId && !value.message?.is_deleted && !value.message?.is_echo &&
-            !value.message?.is_self && !event.ownSender && event.ownRecipient) {
-            // Inbound ingestion is independently idempotent in its own transaction.
+        if (
+    process.env.INSTAGRAM_DIRECT_ENABLED !== 'false' &&
+    type === 'messages' && messageId &&
+    !value.message?.is_deleted &&
+    !value.message?.is_echo &&
+    !value.message?.is_self &&
+    !event.ownSender && event.ownRecipient
+) {
             const processed = await pool.query('SELECT 1 FROM instagram_webhook_receipts WHERE event_key=$1',[event.key]);
             if (processed.rows.length) continue;
             await directAi.ingest({
